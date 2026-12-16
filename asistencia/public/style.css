@@ -1,0 +1,14 @@
+:root{--bg:#f4f6f8;--card:#fff;--ink:#14202b;--mut:#5b6b7a;--ac:#0b6e4f;--err:#b3261e;--line:#dde3e9}
+*{box-sizing:border-box}body{margin:0;font:16px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+.wrap{max-width:960px;margin:0 auto;padding:16px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+h1{font-size:1.4rem;margin:0 0 8px}h2{font-size:1.1rem;margin:0 0 12px}
+input,select,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid var(--line)}
+button{background:var(--ac);color:#fff;border:0;cursor:pointer}button.sec{background:#e8edf1;color:var(--ink)}button:disabled{opacity:.5}
+table{width:100%;border-collapse:collapse;font-size:.92rem}th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.err{color:var(--err)}.ok{color:var(--ac)}.mut{color:var(--mut)}
+.tabs button{background:#e8edf1;color:var(--ink)}.tabs button.on{background:var(--ac);color:#fff}
+.anulado{text-decoration:line-through;color:var(--mut)}
+/* kiosco */
+.k{max-width:420px;margin:0 auto;padding:24px;text-align:center}.reloj{font-size:3rem;font-weight:700;margin:8px 0}
+.k input{width:100%;font-size:1.6rem;text-align:center;margin-bottom:12px}.k button{width:100%;font-size:1.4rem;padding:16px}
+.res{margin-top:16px;padding:16px;border-radius:12px;font-size:1.3rem}.res.ok{background:#e3f4ec}.res.err{background:#fbe9e7}

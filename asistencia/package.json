@@ -1,0 +1,12 @@
+{
+  "name": "asistencia",
+  "version": "1.0.0",
+  "description": "Registro de entrada y salida de empleados (multiempresa, bitácora inalterable)",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "UNLICENSED"
+}

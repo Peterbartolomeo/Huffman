@@ -1,0 +1,31 @@
+# Asistencia — registro de entrada y salida
+
+Sistema multiempresa para llevar el control de asistencia. Sin dependencias (solo Node.js ≥ 22.13).
+
+## Cómo funciona
+- **Kiosco / celular**: cada empresa tiene una liga `https://tu-dominio/k/<slug>`. El empleado escribe su código y PIN; el sistema alterna entrada/salida. Sirve igual en una tablet fija en la entrada o en el celular del empleado (opcional: guardar la ubicación).
+- **Hora del servidor**: nunca se usa la hora del dispositivo.
+- **Bitácora de solo inserción**: los registros no se editan ni se borran (triggers en la base). Las correcciones y anulaciones son renglones nuevos con motivo y autor.
+- **Cadena de hashes**: cada registro incluye el hash del anterior; `Integridad` en el panel detecta cualquier alteración directa a la base de datos.
+- **Panel admin**: empleados (alta, cambio de PIN, desactivar — nunca se borran), registros, correcciones, reporte de horas por día y CSV para Excel.
+- **Multiempresa**: todo está aislado por `empresa_id`; una instalación sirve a muchos clientes.
+
+## Uso
+```bash
+cd asistencia
+node src/cli.js crear-empresa "Mi Empresa" mi-empresa admin@miempresa.mx "una-clave-larga"
+PORT=3000 node src/server.js        # en producción detrás de HTTPS (la cookie es Secure)
+npm test
+```
+Variables: `DB_FILE` (ruta de la base SQLite, por defecto `./asistencia.db`), `PORT`, `INSECURE_COOKIES=1` (solo para pruebas locales sin HTTPS).
+
+## Antes del 1 de enero
+1. Despliega en un servidor con HTTPS (un VPS pequeño o Fly.io/Railway con volumen persistente). **Haz respaldo diario** del archivo `.db`.
+2. Crea la empresa y da de alta a los empleados con su código y PIN.
+3. Prueba una semana en paralelo con el método actual.
+4. Revisa con tu contador o abogado laboral que los campos y la conservación cumplan la normativa aplicable (la LFT, art. 804, exige conservar los controles de asistencia mientras dure la relación laboral y un año más; confirma el plazo vigente de la reforma).
+5. Aviso de privacidad: los empleados deben conocerlo (LFPDPPP). No se guardan datos biométricos.
+
+## Para revender / escalar
+- Cambiar SQLite por PostgreSQL (Supabase) cuando haya muchas empresas: el esquema ya incluye `empresa_id` en todo; solo cambia `db.js` y las consultas.
+- Pendiente (no incluido): cobro/suscripción, recuperación de contraseña por correo, varios admins por empresa, WebAuthn (huella/Face ID del celular), recordatorios de olvidos de marcaje, firma/constancia mensual en PDF.

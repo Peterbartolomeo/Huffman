@@ -1,0 +1,238 @@
+import { hashSecret, verifySecret, token, sha256 } from './crypto.js';
+
+const GENESIS = '0'.repeat(64);
+const SESION_HORAS = 12;
+const ANTIREBOTE_SEG = 60;       // evita doble marcaje accidental
+const MAX_INTENTOS = 5;
+const BLOQUEO_MIN = 5;
+
+export class Error400 extends Error {
+  constructor(msg, status = 400) { super(msg); this.status = status; }
+}
+
+const ahora = () => new Date().toISOString();
+
+// ---------- Hash encadenado ----------
+function calcularHash(r) {
+  return sha256([
+    r.hash_prev, r.seq, r.empresa_id, r.empleado_id, r.tipo, r.ts, r.origen,
+    r.anula_id ?? '', r.motivo ?? '', r.autor ?? '', r.lat ?? '', r.lon ?? '',
+  ].join('|'));
+}
+
+export function crearServicio(db) {
+  const intentos = new Map(); // clave -> {n, hasta}
+
+  function insertarRegistro(r) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const last = db.prepare('SELECT seq, hash FROM registros WHERE empresa_id = ? ORDER BY seq DESC LIMIT 1').get(r.empresa_id);
+      const row = { ...r, seq: (last?.seq ?? 0) + 1, hash_prev: last?.hash ?? GENESIS };
+      row.hash = calcularHash(row);
+      const info = db.prepare(`INSERT INTO registros
+        (empresa_id, seq, empleado_id, tipo, ts, origen, anula_id, motivo, autor, lat, lon, hash_prev, hash)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        row.empresa_id, row.seq, row.empleado_id, row.tipo, row.ts, row.origen,
+        row.anula_id ?? null, row.motivo ?? null, row.autor ?? null, row.lat ?? null, row.lon ?? null,
+        row.hash_prev, row.hash);
+      db.exec('COMMIT');
+      return { ...row, id: Number(info.lastInsertRowid) };
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+  }
+
+  // Registros vigentes de un empleado (sin anulados), ordenados por tiempo.
+  function vigentes(empresaId, empleadoId, desdeIso, hastaIso) {
+    const filas = db.prepare(`
+      SELECT * FROM registros WHERE empresa_id = ? AND tipo IN ('entrada','salida')
+        AND (? IS NULL OR empleado_id = ?) AND ts >= ? AND ts <= ?
+        AND id NOT IN (SELECT anula_id FROM registros WHERE empresa_id = ? AND tipo = 'anulacion')
+      ORDER BY ts, id`).all(empresaId, empleadoId ?? null, empleadoId ?? null, desdeIso, hastaIso, empresaId);
+    return filas;
+  }
+
+  return {
+    // ---------- Empresas / admins ----------
+    crearEmpresa({ nombre, slug, email, password, zona_horaria = 'America/Mexico_City', pide_ubicacion = 0 }) {
+      if (!nombre || !/^[a-z0-9-]{3,40}$/.test(slug || '')) throw new Error400('nombre y slug (a-z, 0-9, -) requeridos');
+      if (!email || (password || '').length < 10) throw new Error400('email y contraseña (mín. 10 caracteres) requeridos');
+      db.exec('BEGIN');
+      try {
+        const e = db.prepare('INSERT INTO empresas (nombre, slug, zona_horaria, pide_ubicacion, creada) VALUES (?,?,?,?,?)')
+          .run(nombre, slug, zona_horaria, pide_ubicacion ? 1 : 0, ahora());
+        db.prepare('INSERT INTO admins (empresa_id, email, pass_hash) VALUES (?,?,?)')
+          .run(e.lastInsertRowid, email.toLowerCase(), hashSecret(password));
+        db.exec('COMMIT');
+        return Number(e.lastInsertRowid);
+      } catch (err) { db.exec('ROLLBACK'); throw new Error400('slug o email ya existen'); }
+    },
+
+    empresaPorSlug(slug) {
+      return db.prepare('SELECT id, nombre, slug, zona_horaria, pide_ubicacion FROM empresas WHERE slug = ?').get(slug);
+    },
+
+    // ---------- Sesión de admin ----------
+    login(email, password) {
+      const key = `login:${(email || '').toLowerCase()}`;
+      this._checarBloqueo(key);
+      const a = db.prepare('SELECT * FROM admins WHERE email = ?').get((email || '').toLowerCase());
+      if (!a || !verifySecret(password || '', a.pass_hash)) {
+        this._falla(key);
+        throw new Error400('Credenciales inválidas', 401);
+      }
+      intentos.delete(key);
+      const t = token();
+      const expira = new Date(Date.now() + SESION_HORAS * 3600e3).toISOString();
+      db.prepare('INSERT INTO sesiones (token_hash, admin_id, expira) VALUES (?,?,?)').run(sha256(t), a.id, expira);
+      return t;
+    },
+    logout(t) { db.prepare('DELETE FROM sesiones WHERE token_hash = ?').run(sha256(t || '')); },
+    adminPorSesion(t) {
+      if (!t) return null;
+      return db.prepare(`SELECT a.id, a.email, a.empresa_id FROM sesiones s JOIN admins a ON a.id = s.admin_id
+        WHERE s.token_hash = ? AND s.expira > ?`).get(sha256(t), ahora()) || null;
+    },
+
+    _checarBloqueo(key) {
+      const i = intentos.get(key);
+      if (i && i.n >= MAX_INTENTOS && i.hasta > Date.now()) throw new Error400('Demasiados intentos. Espera unos minutos.', 429);
+      if (i && i.hasta <= Date.now()) intentos.delete(key);
+    },
+    _falla(key) {
+      const i = intentos.get(key) || { n: 0 };
+      i.n += 1; i.hasta = Date.now() + BLOQUEO_MIN * 60e3;
+      intentos.set(key, i);
+    },
+
+    // ---------- Empleados ----------
+    listarEmpleados(empresaId) {
+      return db.prepare('SELECT id, nombre, codigo, activo, creado FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
+    },
+    crearEmpleado(empresaId, { nombre, codigo, pin }) {
+      if (!nombre?.trim() || !/^[A-Za-z0-9]{1,12}$/.test(codigo || '')) throw new Error400('nombre y código (alfanumérico, máx 12) requeridos');
+      if (!/^\d{4,8}$/.test(pin || '')) throw new Error400('El PIN debe tener de 4 a 8 dígitos');
+      try {
+        const r = db.prepare('INSERT INTO empleados (empresa_id, nombre, codigo, pin_hash, creado) VALUES (?,?,?,?,?)')
+          .run(empresaId, nombre.trim(), codigo, hashSecret(pin), ahora());
+        return Number(r.lastInsertRowid);
+      } catch { throw new Error400('Ya existe un empleado con ese código'); }
+    },
+    cambiarPin(empresaId, id, pin) {
+      if (!/^\d{4,8}$/.test(pin || '')) throw new Error400('El PIN debe tener de 4 a 8 dígitos');
+      const r = db.prepare('UPDATE empleados SET pin_hash = ? WHERE id = ? AND empresa_id = ?').run(hashSecret(pin), id, empresaId);
+      if (!r.changes) throw new Error400('Empleado no encontrado', 404);
+    },
+    // Los empleados nunca se borran: se desactivan (su historial debe conservarse).
+    setActivo(empresaId, id, activo) {
+      const r = db.prepare('UPDATE empleados SET activo = ? WHERE id = ? AND empresa_id = ?').run(activo ? 1 : 0, id, empresaId);
+      if (!r.changes) throw new Error400('Empleado no encontrado', 404);
+    },
+
+    // ---------- Marcaje ----------
+    marcar(slug, { codigo, pin, lat, lon }, ip = '') {
+      const emp = this.empresaPorSlug(slug);
+      if (!emp) throw new Error400('Empresa no encontrada', 404);
+      const key = `pin:${emp.id}:${codigo}`;
+      this._checarBloqueo(key);
+      const e = db.prepare('SELECT * FROM empleados WHERE empresa_id = ? AND codigo = ? AND activo = 1').get(emp.id, String(codigo || ''));
+      if (!e || !verifySecret(String(pin || ''), e.pin_hash)) {
+        this._falla(key);
+        throw new Error400('Código o PIN incorrectos', 401);
+      }
+      intentos.delete(key);
+
+      const ultimo = db.prepare(`SELECT tipo, ts FROM registros WHERE empresa_id = ? AND empleado_id = ?
+        AND tipo IN ('entrada','salida') AND id NOT IN (SELECT anula_id FROM registros WHERE anula_id IS NOT NULL AND empresa_id = ?)
+        ORDER BY ts DESC, id DESC LIMIT 1`).get(emp.id, e.id, emp.id);
+      if (ultimo && Date.now() - Date.parse(ultimo.ts) < ANTIREBOTE_SEG * 1000) {
+        throw new Error400(`Ya marcaste hace menos de ${ANTIREBOTE_SEG} segundos`, 429);
+      }
+      const tipo = ultimo?.tipo === 'entrada' ? 'salida' : 'entrada';
+      const geo = emp.pide_ubicacion && Number.isFinite(+lat) && Number.isFinite(+lon) ? { lat: +lat, lon: +lon } : {};
+      const r = insertarRegistro({ empresa_id: emp.id, empleado_id: e.id, tipo, ts: ahora(), origen: 'kiosco', ...geo });
+      return { nombre: e.nombre, tipo, ts: r.ts, zona_horaria: emp.zona_horaria };
+    },
+
+    // ---------- Correcciones (nunca editan: agregan) ----------
+    corregir(empresaId, autor, { empleado_id, tipo, ts, motivo }) {
+      if (!['entrada', 'salida'].includes(tipo)) throw new Error400('tipo inválido');
+      if (!motivo?.trim()) throw new Error400('El motivo es obligatorio');
+      const t = new Date(ts);
+      if (isNaN(t) || t > new Date()) throw new Error400('Fecha/hora inválida o futura');
+      const e = db.prepare('SELECT id FROM empleados WHERE id = ? AND empresa_id = ?').get(empleado_id, empresaId);
+      if (!e) throw new Error400('Empleado no encontrado', 404);
+      return insertarRegistro({ empresa_id: empresaId, empleado_id: e.id, tipo, ts: t.toISOString(), origen: 'correccion', motivo: motivo.trim(), autor });
+    },
+    anular(empresaId, autor, { registro_id, motivo }) {
+      if (!motivo?.trim()) throw new Error400('El motivo es obligatorio');
+      const r = db.prepare("SELECT * FROM registros WHERE id = ? AND empresa_id = ? AND tipo IN ('entrada','salida')").get(registro_id, empresaId);
+      if (!r) throw new Error400('Registro no encontrado', 404);
+      const ya = db.prepare("SELECT 1 FROM registros WHERE anula_id = ? AND tipo = 'anulacion'").get(r.id);
+      if (ya) throw new Error400('Ese registro ya fue anulado');
+      return insertarRegistro({ empresa_id: empresaId, empleado_id: r.empleado_id, tipo: 'anulacion', ts: ahora(), origen: 'correccion', anula_id: r.id, motivo: motivo.trim(), autor });
+    },
+
+    // ---------- Consultas ----------
+    listarRegistros(empresaId, { desde, hasta }) {
+      const [d, h] = rangoUtc(desde, hasta);
+      return db.prepare(`SELECT r.id, r.seq, r.empleado_id, e.nombre, e.codigo, r.tipo, r.ts, r.origen, r.anula_id, r.motivo, r.autor,
+          EXISTS (SELECT 1 FROM registros a WHERE a.anula_id = r.id AND a.tipo = 'anulacion') AS anulado
+        FROM registros r JOIN empleados e ON e.id = r.empleado_id
+        WHERE r.empresa_id = ? AND r.ts >= ? AND r.ts <= ? ORDER BY r.ts DESC, r.id DESC LIMIT 2000`).all(empresaId, d, h);
+    },
+
+    // Horas por empleado y día (entrada→salida emparejadas; la jornada cuenta en el día de la entrada).
+    reporte(empresaId, { desde, hasta }) {
+      const emp = db.prepare('SELECT zona_horaria FROM empresas WHERE id = ?').get(empresaId);
+      const tz = emp.zona_horaria;
+      const [dUtc, hUtc] = rangoUtc(desde, hasta, 1);
+      const fecha = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+      const hora = new Intl.DateTimeFormat('es-MX', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false });
+      const filas = [];
+      for (const e of db.prepare('SELECT id, nombre, codigo FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId)) {
+        const dias = new Map();
+        const dia = (f) => { if (!dias.has(f)) dias.set(f, { fecha: f, entrada: null, salida: null, minutos: 0, incompleto: false }); return dias.get(f); };
+        let abierta = null;
+        for (const r of vigentes(empresaId, e.id, dUtc, hUtc)) {
+          const t = new Date(r.ts);
+          if (r.tipo === 'entrada') {
+            if (abierta) dia(fecha.format(new Date(abierta.ts))).incompleto = true;
+            abierta = r;
+            const d = dia(fecha.format(t)); d.entrada ??= hora.format(t);
+          } else if (abierta) {
+            const d = dia(fecha.format(new Date(abierta.ts)));
+            d.salida = hora.format(t); d.minutos += Math.round((t - new Date(abierta.ts)) / 60000);
+            abierta = null;
+          } else {
+            const d = dia(fecha.format(t)); d.salida = hora.format(t); d.incompleto = true; // salida sin entrada
+          }
+        }
+        if (abierta) dia(fecha.format(new Date(abierta.ts))).incompleto = true;
+        for (const d of [...dias.values()].sort((a, b) => a.fecha.localeCompare(b.fecha))) {
+          if (d.fecha >= desde && d.fecha <= hasta) filas.push({ empleado_id: e.id, nombre: e.nombre, codigo: e.codigo, ...d, horas: +(d.minutos / 60).toFixed(2) });
+        }
+      }
+      return filas;
+    },
+
+    // Recalcula toda la cadena; cualquier alteración directa a la base se detecta.
+    verificarCadena(empresaId) {
+      let prev = GENESIS, n = 0;
+      for (const r of db.prepare('SELECT * FROM registros WHERE empresa_id = ? ORDER BY seq').iterate(empresaId)) {
+        n++;
+        if (r.seq !== n || r.hash_prev !== prev || r.hash !== calcularHash(r)) {
+          return { ok: false, registros: n, falla_en_seq: r.seq };
+        }
+        prev = r.hash;
+      }
+      return { ok: true, registros: n, ultimo_hash: prev };
+    },
+  };
+}
+
+function rangoUtc(desde, hasta, margenDias = 0) {
+  const ok = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
+  if (!ok(desde) || !ok(hasta)) throw new Error400('desde y hasta (YYYY-MM-DD) requeridos');
+  const d = new Date(`${desde}T00:00:00Z`), h = new Date(`${hasta}T23:59:59Z`);
+  d.setUTCDate(d.getUTCDate() - margenDias); h.setUTCDate(h.getUTCDate() + margenDias + 1);
+  return [d.toISOString(), h.toISOString()];
+}
