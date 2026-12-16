@@ -15,7 +15,7 @@ const ahora = () => new Date().toISOString();
 // ---------- Hash encadenado ----------
 function calcularHash(r) {
   return sha256([
-    r.hash_prev, r.seq, r.empresa_id, r.empleado_id, r.tipo, r.ts, r.origen,
+    r.hash_prev, r.seq, r.empresa_id, r.empleado_id, r.sucursal_id, r.tipo, r.ts, r.origen,
     r.anula_id ?? '', r.motivo ?? '', r.autor ?? '', r.lat ?? '', r.lon ?? '',
   ].join('|'));
 }
@@ -30,9 +30,9 @@ export function crearServicio(db) {
       const row = { ...r, seq: (last?.seq ?? 0) + 1, hash_prev: last?.hash ?? GENESIS };
       row.hash = calcularHash(row);
       const info = db.prepare(`INSERT INTO registros
-        (empresa_id, seq, empleado_id, tipo, ts, origen, anula_id, motivo, autor, lat, lon, hash_prev, hash)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        row.empresa_id, row.seq, row.empleado_id, row.tipo, row.ts, row.origen,
+        (empresa_id, seq, empleado_id, sucursal_id, tipo, ts, origen, anula_id, motivo, autor, lat, lon, hash_prev, hash)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        row.empresa_id, row.seq, row.empleado_id, row.sucursal_id, row.tipo, row.ts, row.origen,
         row.anula_id ?? null, row.motivo ?? null, row.autor ?? null, row.lat ?? null, row.lon ?? null,
         row.hash_prev, row.hash);
       db.exec('COMMIT');
@@ -52,7 +52,7 @@ export function crearServicio(db) {
 
   return {
     // ---------- Empresas / admins ----------
-    crearEmpresa({ nombre, slug, email, password, zona_horaria = 'America/Mexico_City', pide_ubicacion = 0 }) {
+    crearEmpresa({ nombre, slug, email, password, zona_horaria = 'America/Mexico_City', pide_ubicacion = 0, sucursales = [{ nombre: 'Principal', slug: 'principal' }] }) {
       if (!nombre || !/^[a-z0-9-]{3,40}$/.test(slug || '')) throw new Error400('nombre y slug (a-z, 0-9, -) requeridos');
       if (!email || (password || '').length < 10) throw new Error400('email y contraseña (mín. 10 caracteres) requeridos');
       db.exec('BEGIN');
@@ -61,6 +61,10 @@ export function crearServicio(db) {
           .run(nombre, slug, zona_horaria, pide_ubicacion ? 1 : 0, ahora());
         db.prepare('INSERT INTO admins (empresa_id, email, pass_hash) VALUES (?,?,?)')
           .run(e.lastInsertRowid, email.toLowerCase(), hashSecret(password));
+        for (const s of sucursales) {
+          if (!s.nombre || !/^[a-z0-9-]{2,40}$/.test(s.slug || '')) throw new Error('sucursal inválida');
+          db.prepare('INSERT INTO sucursales (empresa_id, nombre, slug) VALUES (?,?,?)').run(e.lastInsertRowid, s.nombre, s.slug);
+        }
         db.exec('COMMIT');
         return Number(e.lastInsertRowid);
       } catch (err) { db.exec('ROLLBACK'); throw new Error400('slug o email ya existen'); }
@@ -68,6 +72,17 @@ export function crearServicio(db) {
 
     empresaPorSlug(slug) {
       return db.prepare('SELECT id, nombre, slug, zona_horaria, pide_ubicacion FROM empresas WHERE slug = ?').get(slug);
+    },
+
+    // ---------- Sucursales ----------
+    listarSucursales(empresaId) {
+      return db.prepare('SELECT id, nombre, slug FROM sucursales WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
+    },
+    crearSucursal(empresaId, { nombre, slug }) {
+      if (!nombre?.trim() || !/^[a-z0-9-]{2,40}$/.test(slug || '')) throw new Error400('nombre y slug (a-z, 0-9, -) requeridos');
+      try {
+        return Number(db.prepare('INSERT INTO sucursales (empresa_id, nombre, slug) VALUES (?,?,?)').run(empresaId, nombre.trim(), slug).lastInsertRowid);
+      } catch { throw new Error400('Ya existe una sucursal con ese slug'); }
     },
 
     // ---------- Sesión de admin ----------
@@ -128,9 +143,11 @@ export function crearServicio(db) {
     },
 
     // ---------- Marcaje ----------
-    marcar(slug, { codigo, pin, lat, lon }, ip = '') {
+    marcar(slug, sucursalSlug, { codigo, pin, lat, lon }) {
       const emp = this.empresaPorSlug(slug);
       if (!emp) throw new Error400('Empresa no encontrada', 404);
+      const suc = db.prepare('SELECT id, nombre FROM sucursales WHERE empresa_id = ? AND slug = ?').get(emp.id, sucursalSlug);
+      if (!suc) throw new Error400('Sucursal no encontrada', 404);
       const key = `pin:${emp.id}:${codigo}`;
       this._checarBloqueo(key);
       const e = db.prepare('SELECT * FROM empleados WHERE empresa_id = ? AND codigo = ? AND activo = 1').get(emp.id, String(codigo || ''));
@@ -148,19 +165,21 @@ export function crearServicio(db) {
       }
       const tipo = ultimo?.tipo === 'entrada' ? 'salida' : 'entrada';
       const geo = emp.pide_ubicacion && Number.isFinite(+lat) && Number.isFinite(+lon) ? { lat: +lat, lon: +lon } : {};
-      const r = insertarRegistro({ empresa_id: emp.id, empleado_id: e.id, tipo, ts: ahora(), origen: 'kiosco', ...geo });
-      return { nombre: e.nombre, tipo, ts: r.ts, zona_horaria: emp.zona_horaria };
+      const r = insertarRegistro({ empresa_id: emp.id, empleado_id: e.id, sucursal_id: suc.id, tipo, ts: ahora(), origen: 'kiosco', ...geo });
+      return { nombre: e.nombre, sucursal: suc.nombre, tipo, ts: r.ts, zona_horaria: emp.zona_horaria };
     },
 
     // ---------- Correcciones (nunca editan: agregan) ----------
-    corregir(empresaId, autor, { empleado_id, tipo, ts, motivo }) {
+    corregir(empresaId, autor, { empleado_id, sucursal_id, tipo, ts, motivo }) {
       if (!['entrada', 'salida'].includes(tipo)) throw new Error400('tipo inválido');
       if (!motivo?.trim()) throw new Error400('El motivo es obligatorio');
       const t = new Date(ts);
       if (isNaN(t) || t > new Date()) throw new Error400('Fecha/hora inválida o futura');
       const e = db.prepare('SELECT id FROM empleados WHERE id = ? AND empresa_id = ?').get(empleado_id, empresaId);
       if (!e) throw new Error400('Empleado no encontrado', 404);
-      return insertarRegistro({ empresa_id: empresaId, empleado_id: e.id, tipo, ts: t.toISOString(), origen: 'correccion', motivo: motivo.trim(), autor });
+      const s = db.prepare('SELECT id FROM sucursales WHERE id = ? AND empresa_id = ?').get(sucursal_id, empresaId);
+      if (!s) throw new Error400('Sucursal no encontrada', 404);
+      return insertarRegistro({ empresa_id: empresaId, empleado_id: e.id, sucursal_id: s.id, tipo, ts: t.toISOString(), origen: 'correccion', motivo: motivo.trim(), autor });
     },
     anular(empresaId, autor, { registro_id, motivo }) {
       if (!motivo?.trim()) throw new Error400('El motivo es obligatorio');
@@ -168,20 +187,22 @@ export function crearServicio(db) {
       if (!r) throw new Error400('Registro no encontrado', 404);
       const ya = db.prepare("SELECT 1 FROM registros WHERE anula_id = ? AND tipo = 'anulacion'").get(r.id);
       if (ya) throw new Error400('Ese registro ya fue anulado');
-      return insertarRegistro({ empresa_id: empresaId, empleado_id: r.empleado_id, tipo: 'anulacion', ts: ahora(), origen: 'correccion', anula_id: r.id, motivo: motivo.trim(), autor });
+      return insertarRegistro({ empresa_id: empresaId, empleado_id: r.empleado_id, sucursal_id: r.sucursal_id, tipo: 'anulacion', ts: ahora(), origen: 'correccion', anula_id: r.id, motivo: motivo.trim(), autor });
     },
 
     // ---------- Consultas ----------
-    listarRegistros(empresaId, { desde, hasta }) {
+    listarRegistros(empresaId, { desde, hasta, sucursal_id }) {
       const [d, h] = rangoUtc(desde, hasta);
-      return db.prepare(`SELECT r.id, r.seq, r.empleado_id, e.nombre, e.codigo, r.tipo, r.ts, r.origen, r.anula_id, r.motivo, r.autor,
+      return db.prepare(`SELECT r.id, r.seq, r.empleado_id, e.nombre, e.codigo, s.nombre AS sucursal, r.tipo, r.ts, r.origen, r.anula_id, r.motivo, r.autor,
           EXISTS (SELECT 1 FROM registros a WHERE a.anula_id = r.id AND a.tipo = 'anulacion') AS anulado
-        FROM registros r JOIN empleados e ON e.id = r.empleado_id
-        WHERE r.empresa_id = ? AND r.ts >= ? AND r.ts <= ? ORDER BY r.ts DESC, r.id DESC LIMIT 2000`).all(empresaId, d, h);
+        FROM registros r JOIN empleados e ON e.id = r.empleado_id JOIN sucursales s ON s.id = r.sucursal_id
+        WHERE r.empresa_id = ? AND r.ts >= ? AND r.ts <= ? AND (? IS NULL OR r.sucursal_id = ?)
+        ORDER BY r.ts DESC, r.id DESC LIMIT 2000`).all(empresaId, d, h, sucursal_id ? +sucursal_id : null, sucursal_id ? +sucursal_id : null);
     },
 
     // Horas por empleado y día (entrada→salida emparejadas; la jornada cuenta en el día de la entrada).
-    reporte(empresaId, { desde, hasta }) {
+    reporte(empresaId, { desde, hasta, sucursal_id }) {
+      const sucNombre = new Map(db.prepare('SELECT id, nombre FROM sucursales WHERE empresa_id = ?').all(empresaId).map((s) => [s.id, s.nombre]));
       const emp = db.prepare('SELECT zona_horaria FROM empresas WHERE id = ?').get(empresaId);
       const tz = emp.zona_horaria;
       const [dUtc, hUtc] = rangoUtc(desde, hasta, 1);
@@ -190,25 +211,29 @@ export function crearServicio(db) {
       const filas = [];
       for (const e of db.prepare('SELECT id, nombre, codigo FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId)) {
         const dias = new Map();
-        const dia = (f) => { if (!dias.has(f)) dias.set(f, { fecha: f, entrada: null, salida: null, minutos: 0, incompleto: false }); return dias.get(f); };
+        const dia = (f) => { if (!dias.has(f)) dias.set(f, { fecha: f, sucursal: null, sucursal_id: null, entrada: null, salida: null, minutos: 0, incompleto: false }); return dias.get(f); };
+        const marca = (d, r) => { if (d.sucursal_id == null) { d.sucursal_id = r.sucursal_id; d.sucursal = sucNombre.get(r.sucursal_id); } else if (d.sucursal_id !== r.sucursal_id && !d.sucursal.includes(sucNombre.get(r.sucursal_id))) d.sucursal += ` → ${sucNombre.get(r.sucursal_id)}`; };
         let abierta = null;
         for (const r of vigentes(empresaId, e.id, dUtc, hUtc)) {
           const t = new Date(r.ts);
           if (r.tipo === 'entrada') {
             if (abierta) dia(fecha.format(new Date(abierta.ts))).incompleto = true;
             abierta = r;
-            const d = dia(fecha.format(t)); d.entrada ??= hora.format(t);
+            const d = dia(fecha.format(t)); d.entrada ??= hora.format(t); marca(d, r);
           } else if (abierta) {
             const d = dia(fecha.format(new Date(abierta.ts)));
-            d.salida = hora.format(t); d.minutos += Math.round((t - new Date(abierta.ts)) / 60000);
+            d.salida = hora.format(t); d.minutos += Math.round((t - new Date(abierta.ts)) / 60000); marca(d, r);
             abierta = null;
           } else {
-            const d = dia(fecha.format(t)); d.salida = hora.format(t); d.incompleto = true; // salida sin entrada
+            const d = dia(fecha.format(t)); d.salida = hora.format(t); d.incompleto = true; marca(d, r); // salida sin entrada
           }
         }
         if (abierta) dia(fecha.format(new Date(abierta.ts))).incompleto = true;
         for (const d of [...dias.values()].sort((a, b) => a.fecha.localeCompare(b.fecha))) {
-          if (d.fecha >= desde && d.fecha <= hasta) filas.push({ empleado_id: e.id, nombre: e.nombre, codigo: e.codigo, ...d, horas: +(d.minutos / 60).toFixed(2) });
+          if (d.fecha >= desde && d.fecha <= hasta && (!sucursal_id || d.sucursal_id === +sucursal_id)) {
+            const { sucursal_id: _s, ...resto } = d;
+            filas.push({ empleado_id: e.id, nombre: e.nombre, codigo: e.codigo, ...resto, horas: +(d.minutos / 60).toFixed(2) });
+          }
         }
       }
       return filas;

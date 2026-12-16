@@ -45,12 +45,13 @@ export function crearServidor(db = openDb()) {
     try {
       // ----- API pública del kiosco -----
       let m;
-      if ((m = p.match(/^\/api\/kiosko\/([a-z0-9-]+)$/)) && req.method === 'GET') {
+      if ((m = p.match(/^\/api\/kiosko\/([a-z0-9-]+)\/([a-z0-9-]+)$/)) && req.method === 'GET') {
         const e = svc.empresaPorSlug(m[1]);
-        return e ? json(res, 200, { nombre: e.nombre, pide_ubicacion: !!e.pide_ubicacion, zona_horaria: e.zona_horaria }) : json(res, 404, { error: 'Empresa no encontrada' });
+        const s = e && svc.listarSucursales(e.id).find((x) => x.slug === m[2]);
+        return s ? json(res, 200, { nombre: e.nombre, sucursal: s.nombre, pide_ubicacion: !!e.pide_ubicacion, zona_horaria: e.zona_horaria }) : json(res, 404, { error: 'Sucursal no encontrada' });
       }
-      if ((m = p.match(/^\/api\/kiosko\/([a-z0-9-]+)\/marcar$/)) && req.method === 'POST') {
-        return json(res, 200, svc.marcar(m[1], await leerJson(req)));
+      if ((m = p.match(/^\/api\/kiosko\/([a-z0-9-]+)\/([a-z0-9-]+)\/marcar$/)) && req.method === 'POST') {
+        return json(res, 200, svc.marcar(m[1], m[2], await leerJson(req)));
       }
 
       // ----- Login -----
@@ -77,6 +78,8 @@ export function crearServidor(db = openDb()) {
         if (p === '/api/admin/empleados' && req.method === 'POST') return json(res, 201, { id: svc.crearEmpleado(eid, await leerJson(req)) });
         if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/pin$/)) && req.method === 'POST') { svc.cambiarPin(eid, +m[1], (await leerJson(req)).pin); return json(res, 200, { ok: true }); }
         if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/activo$/)) && req.method === 'POST') { svc.setActivo(eid, +m[1], (await leerJson(req)).activo); return json(res, 200, { ok: true }); }
+        if (p === '/api/admin/sucursales' && req.method === 'GET') return json(res, 200, svc.listarSucursales(eid));
+        if (p === '/api/admin/sucursales' && req.method === 'POST') return json(res, 201, { id: svc.crearSucursal(eid, await leerJson(req)) });
         if (p === '/api/admin/registros' && req.method === 'GET') return json(res, 200, svc.listarRegistros(eid, q));
         if (p === '/api/admin/correcciones' && req.method === 'POST') return json(res, 201, svc.corregir(eid, admin.email, await leerJson(req)));
         if (p === '/api/admin/anulaciones' && req.method === 'POST') return json(res, 201, svc.anular(eid, admin.email, await leerJson(req)));
@@ -94,7 +97,7 @@ export function crearServidor(db = openDb()) {
 
       // ----- Estáticos -----
       if (req.method !== 'GET') return json(res, 405, { error: 'Método no permitido' });
-      let file = p === '/' ? '/admin.html' : /^\/k\/[a-z0-9-]+$/.test(p) ? '/kiosk.html' : p;
+      let file = p === '/' ? '/admin.html' : /^\/k\/[a-z0-9-]+\/[a-z0-9-]+$/.test(p) ? '/kiosk.html' : p;
       const full = path.normalize(path.join(PUBLIC, file));
       if (!full.startsWith(PUBLIC + path.sep)) return json(res, 403, { error: 'Prohibido' });
       try {

@@ -17,6 +17,23 @@ const hace = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return d
 const fmt = (iso) => new Date(iso).toLocaleString('es-MX', { timeZone: 'America/Mexico_City', hour12: false });
 const tabla = (cols, filas, fila) => h('table', {}, h('thead', {}, h('tr', {}, cols.map((c) => h('th', {}, c)))), h('tbody', {}, filas.map(fila)));
 
+const selSucursal = (sucs, todas = true) => h('select', {}, todas ? h('option', { value: '' }, 'Todas las sucursales') : null, sucs.map((s) => h('option', { value: s.id }, s.nombre)));
+
+async function vSucursales(empresaSlug) {
+  const lista = await api('sucursales');
+  const msg = h('p');
+  const f = h('form', { class: 'row', onsubmit: async (e) => {
+    e.preventDefault();
+    try { await api('sucursales', 'POST', { nombre: f.nombre.value, slug: f.slug.value }); inicio(); }
+    catch (x) { msg.className = 'err'; msg.textContent = x.message; } } },
+    h('input', { name: 'nombre', placeholder: 'Nombre (ej. Sucursal Norte)', required: '' }),
+    h('input', { name: 'slug', placeholder: 'slug (ej. norte)', pattern: '[a-z0-9-]{2,40}', required: '' }), h('button', {}, 'Agregar sucursal'));
+  return h('div', { class: 'card' }, h('h2', {}, 'Sucursales'),
+    h('p', { class: 'mut' }, 'Abre la liga de cada sucursal en su tablet (o guárdala como acceso directo en el celular). Un empleado puede marcar en cualquiera de ellas.'),
+    tabla(['Sucursal', 'Liga de registro'], lista, (s) => { const u = `${location.origin}/k/${empresaSlug}/${s.slug}`; return h('tr', {}, h('td', {}, s.nombre), h('td', {}, h('a', { href: u, target: '_blank' }, u))); }),
+    h('h2', { style: 'margin-top:16px' }, 'Nueva sucursal'), f, msg);
+}
+
 function login(msg) {
   app.replaceChildren(h('div', { class: 'card', style: 'max-width:380px;margin:40px auto' },
     h('h1', {}, 'Administración de asistencia'),
@@ -29,15 +46,13 @@ function login(msg) {
 async function inicio() {
   const yo = await api('yo'); if (!yo) return;
   const cont = h('div');
-  const tabs = { Empleados: vEmpleados, Registros: vRegistros, Reporte: vReporte, Integridad: vIntegridad };
+  const tabs = { Empleados: vEmpleados, Sucursales: () => vSucursales(yo.empresa.slug), Registros: vRegistros, Reporte: vReporte, Integridad: vIntegridad };
   const nav = h('div', { class: 'row tabs' });
   const ir = async (n) => { [...nav.children].forEach((b) => b.classList.toggle('on', b.textContent === n)); cont.replaceChildren(await tabs[n]()); };
   Object.keys(tabs).forEach((n) => nav.append(h('button', { onclick: () => ir(n) }, n)));
-  const url = `${location.origin}/k/${yo.empresa.slug}`;
   app.replaceChildren(
     h('div', { class: 'row' }, h('h1', { style: 'flex:1' }, yo.empresa.nombre),
       h('button', { class: 'sec', onclick: async () => { await api('logout', 'POST', {}); login(); } }, 'Salir')),
-    h('div', { class: 'card' }, h('b', {}, 'Liga de registro (tablet / celular): '), h('a', { href: url, target: '_blank' }, url)),
     nav, cont);
   ir('Empleados');
 }
@@ -60,11 +75,12 @@ async function vEmpleados() {
 
 async function vRegistros() {
   const desde = h('input', { type: 'date', value: hace(7) }), hasta = h('input', { type: 'date', value: hoy() });
+  const sucs = await api('sucursales'); const fsuc = selSucursal(sucs);
   const out = h('div');
   const cargar = async () => {
-    const regs = await api(`registros?desde=${desde.value}&hasta=${hasta.value}`);
-    out.replaceChildren(tabla(['#', 'Empleado', 'Tipo', 'Fecha y hora', 'Origen', 'Motivo / autor', ''], regs, (r) =>
-      h('tr', { class: r.anulado || r.tipo === 'anulacion' ? 'anulado' : '' }, h('td', {}, r.seq), h('td', {}, `${r.nombre} (${r.codigo})`),
+    const regs = await api(`registros?desde=${desde.value}&hasta=${hasta.value}&sucursal_id=${fsuc.value}`);
+    out.replaceChildren(tabla(['#', 'Empleado', 'Sucursal', 'Tipo', 'Fecha y hora', 'Origen', 'Motivo / autor', ''], regs, (r) =>
+      h('tr', { class: r.anulado || r.tipo === 'anulacion' ? 'anulado' : '' }, h('td', {}, r.seq), h('td', {}, `${r.nombre} (${r.codigo})`), h('td', {}, r.sucursal),
         h('td', {}, r.tipo === 'anulacion' ? `anula #${r.anula_id}` : r.tipo), h('td', {}, fmt(r.ts)), h('td', {}, r.origen),
         h('td', {}, [r.motivo, r.autor].filter(Boolean).join(' · ')),
         h('td', {}, r.tipo !== 'anulacion' && !r.anulado ? h('button', { class: 'sec', onclick: async () => {
@@ -73,29 +89,31 @@ async function vRegistros() {
   };
   const emps = await api('empleados');
   const fe = h('select', { name: 'empleado_id' }, emps.map((e) => h('option', { value: e.id }, `${e.nombre} (${e.codigo})`)));
+  const fs = selSucursal(sucs, false);
   const ft = h('select', { name: 'tipo' }, h('option', { value: 'entrada' }, 'entrada'), h('option', { value: 'salida' }, 'salida'));
   const fd = h('input', { type: 'datetime-local', required: '' }), fm = h('input', { placeholder: 'Motivo (obligatorio)', required: '', size: 30 });
   const corr = h('form', { class: 'row', onsubmit: async (e) => {
     e.preventDefault();
-    try { await api('correcciones', 'POST', { empleado_id: +fe.value, tipo: ft.value, ts: new Date(fd.value).toISOString(), motivo: fm.value }); fm.value = ''; cargar(); }
-    catch (x) { alert(x.message); } } }, fe, ft, fd, fm, h('button', {}, 'Agregar registro omitido'));
-  desde.onchange = hasta.onchange = cargar; cargar();
-  return h('div', {}, h('div', { class: 'card' }, h('h2', {}, 'Registros'), h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta), out),
+    try { await api('correcciones', 'POST', { empleado_id: +fe.value, sucursal_id: +fs.value, tipo: ft.value, ts: new Date(fd.value).toISOString(), motivo: fm.value }); fm.value = ''; cargar(); }
+    catch (x) { alert(x.message); } } }, fe, fs, ft, fd, fm, h('button', {}, 'Agregar registro omitido'));
+  desde.onchange = hasta.onchange = fsuc.onchange = cargar; cargar();
+  return h('div', {}, h('div', { class: 'card' }, h('h2', {}, 'Registros'), h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta, fsuc), out),
     h('div', { class: 'card' }, h('h2', {}, 'Corrección manual'), h('p', { class: 'mut' }, 'No se edita ni se borra nada: la corrección queda como un registro nuevo con motivo y autor.'), corr));
 }
 
 async function vReporte() {
   const desde = h('input', { type: 'date', value: hace(14) }), hasta = h('input', { type: 'date', value: hoy() });
+  const fsuc = selSucursal(await api('sucursales'));
   const out = h('div');
   const cargar = async () => {
-    const f = await api(`reporte?desde=${desde.value}&hasta=${hasta.value}`);
-    out.replaceChildren(tabla(['Fecha', 'Empleado', 'Entrada', 'Salida', 'Horas', ''], f, (r) => h('tr', {}, h('td', {}, r.fecha), h('td', {}, r.nombre),
+    const f = await api(`reporte?desde=${desde.value}&hasta=${hasta.value}&sucursal_id=${fsuc.value}`);
+    out.replaceChildren(tabla(['Fecha', 'Empleado', 'Sucursal', 'Entrada', 'Salida', 'Horas', ''], f, (r) => h('tr', {}, h('td', {}, r.fecha), h('td', {}, r.nombre), h('td', {}, r.sucursal || '—'),
       h('td', {}, r.entrada || '—'), h('td', {}, r.salida || '—'), h('td', {}, r.horas.toFixed(2)), h('td', { class: 'err' }, r.incompleto ? 'Incompleto' : ''))));
   };
-  desde.onchange = hasta.onchange = cargar; cargar();
+  desde.onchange = hasta.onchange = fsuc.onchange = cargar; cargar();
   return h('div', { class: 'card' }, h('h2', {}, 'Reporte de horas'),
-    h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta,
-      h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/reporte?formato=csv&desde=${desde.value}&hasta=${hasta.value}`; } }, 'Descargar CSV (Excel)')), out);
+    h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta, fsuc,
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/reporte?formato=csv&desde=${desde.value}&hasta=${hasta.value}&sucursal_id=${fsuc.value}`; } }, 'Descargar CSV (Excel)')), out);
 }
 
 async function vIntegridad() {

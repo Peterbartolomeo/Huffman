@@ -12,7 +12,7 @@ const adm = (path, method = 'GET', body) => fetch(base + '/api/admin/' + path, {
 before(async () => {
   db = openDb(':memory:');
   const svc = crearServicio(db);
-  svc.crearEmpresa({ nombre: 'Taller Demo', slug: 'demo', email: 'a@demo.mx', password: 'una-clave-larga-1' });
+  svc.crearEmpresa({ nombre: 'Taller Demo', slug: 'demo', email: 'a@demo.mx', password: 'una-clave-larga-1', sucursales: [{ nombre: 'Centro', slug: 'centro' }, { nombre: 'Norte', slug: 'norte' }] });
   svc.crearEmpresa({ nombre: 'Otra SA', slug: 'otra', email: 'b@otra.mx', password: 'otra-clave-larga-2' });
   srv = crearServidor(db).listen(0);
   base = `http://localhost:${srv.address().port}`;
@@ -37,18 +37,18 @@ test('alta de empleado valida PIN y código duplicado', async () => {
 });
 
 test('marcaje: entrada, antirebote y PIN incorrecto', async () => {
-  const ok = await post('/api/kiosko/demo/marcar', { codigo: '101', pin: '4821' });
+  const ok = await post('/api/kiosko/demo/centro/marcar', { codigo: '101', pin: '4821' });
   assert.equal(ok.status, 200);
   const d = await ok.json();
   assert.equal(d.tipo, 'entrada'); assert.equal(d.nombre, 'Ana López');
-  assert.equal((await post('/api/kiosko/demo/marcar', { codigo: '101', pin: '4821' })).status, 429, 'antirebote');
-  assert.equal((await post('/api/kiosko/demo/marcar', { codigo: '102', pin: '0000' })).status, 401);
-  assert.equal((await post('/api/kiosko/noexiste/marcar', { codigo: '1', pin: '1' })).status, 404);
+  assert.equal((await post('/api/kiosko/demo/centro/marcar', { codigo: '101', pin: '4821' })).status, 429, 'antirebote');
+  assert.equal((await post('/api/kiosko/demo/centro/marcar', { codigo: '102', pin: '0000' })).status, 401);
+  assert.equal((await post('/api/kiosko/noexiste/centro/marcar', { codigo: '1', pin: '1' })).status, 404);
 });
 
 test('bloqueo tras 5 PIN incorrectos', async () => {
-  for (let i = 0; i < 5; i++) await post('/api/kiosko/demo/marcar', { codigo: '102', pin: '1111' });
-  assert.equal((await post('/api/kiosko/demo/marcar', { codigo: '102', pin: '7390' })).status, 429);
+  for (let i = 0; i < 5; i++) await post('/api/kiosko/demo/centro/marcar', { codigo: '102', pin: '1111' });
+  assert.equal((await post('/api/kiosko/demo/centro/marcar', { codigo: '102', pin: '7390' })).status, 429);
 });
 
 test('correcciones, anulaciones y reporte de horas', async () => {
@@ -57,14 +57,17 @@ test('correcciones, anulaciones y reporte de horas', async () => {
   const ayer = new Date(Date.now() - 24 * 3600e3);
   const at = (h) => { const d = new Date(ayer); d.setUTCHours(h, 0, 0, 0); return d.toISOString(); };
 
-  assert.equal((await adm('correcciones', 'POST', { empleado_id: luis, tipo: 'entrada', ts: at(14), motivo: '' })).status, 400, 'motivo obligatorio');
-  assert.equal((await adm('correcciones', 'POST', { empleado_id: luis, tipo: 'entrada', ts: at(14), motivo: 'Olvidó marcar' })).status, 201);
-  const sal = await (await adm('correcciones', 'POST', { empleado_id: luis, tipo: 'salida', ts: at(22), motivo: 'Olvidó marcar' })).json();
+  assert.equal((await adm('correcciones', 'POST', { empleado_id: luis, sucursal_id: 1, tipo: 'entrada', ts: at(14), motivo: '' })).status, 400, 'motivo obligatorio');
+  assert.equal((await adm('correcciones', 'POST', { empleado_id: luis, sucursal_id: 1, tipo: 'entrada', ts: at(14), motivo: 'Olvidó marcar' })).status, 201);
+  const sal = await (await adm('correcciones', 'POST', { empleado_id: luis, sucursal_id: 2, tipo: 'salida', ts: at(22), motivo: 'Olvidó marcar' })).json();
 
   const f = new Date(at(14)).toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' });
   let rep = await (await adm(`reporte?desde=${f}&hasta=${f}`)).json();
   const fila = rep.find((r) => r.codigo === '102');
   assert.equal(fila.horas, 8); assert.equal(fila.incompleto, false);
+  assert.equal(fila.sucursal, 'Centro → Norte', 'entró en una sucursal y salió en otra');
+  const soloNorte = await (await adm(`reporte?desde=${f}&hasta=${f}&sucursal_id=2`)).json();
+  assert.equal(soloNorte.filter((r) => r.codigo === '102').length, 0, 'el filtro usa la sucursal de la entrada');
 
   // Anular la salida deja la jornada incompleta; el renglón original sigue existiendo.
   assert.equal((await adm('anulaciones', 'POST', { registro_id: sal.id, motivo: 'Captura errónea' })).status, 201);
@@ -73,6 +76,15 @@ test('correcciones, anulaciones y reporte de horas', async () => {
   assert.equal(rep.find((r) => r.codigo === '102').incompleto, true);
   const regs = await (await adm(`registros?desde=${f}&hasta=${f}`)).json();
   assert.ok(regs.some((r) => r.id === sal.id && r.anulado), 'el registro anulado se conserva');
+});
+
+test('sucursales: alta, marcaje en otra sucursal y sucursal inexistente', async () => {
+  assert.equal((await adm('sucursales', 'POST', { nombre: 'Sur', slug: 'sur' })).status, 201);
+  assert.equal((await adm('sucursales', 'POST', { nombre: 'Sur', slug: 'sur' })).status, 400);
+  assert.equal((await post('/api/kiosko/demo/fantasma/marcar', { codigo: '101', pin: '4821' })).status, 404);
+  const suc = await (await adm('sucursales')).json();
+  assert.deepEqual(suc.map((s) => s.slug).sort(), ['centro', 'norte', 'sur']);
+  assert.equal((await adm('correcciones', 'POST', { empleado_id: 1, sucursal_id: 999, tipo: 'entrada', ts: new Date(Date.now() - 1000).toISOString(), motivo: 'x' })).status, 404);
 });
 
 test('exporta CSV', async () => {
@@ -89,7 +101,7 @@ test('aislamiento entre empresas', async () => {
   assert.deepEqual(emps, []);
   const luis = (await (await adm('empleados')).json())[1].id;
   const r = await fetch(base + '/api/admin/correcciones', { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: c2 },
-    body: JSON.stringify({ empleado_id: luis, tipo: 'entrada', ts: new Date(Date.now() - 1000).toISOString(), motivo: 'x' }) });
+    body: JSON.stringify({ empleado_id: luis, sucursal_id: 1, tipo: 'entrada', ts: new Date(Date.now() - 1000).toISOString(), motivo: 'x' }) });
   assert.equal(r.status, 404);
 });
 
@@ -109,5 +121,5 @@ test('la bitácora no se puede editar ni borrar, y la cadena se verifica', async
 test('no sirve archivos fuera de public', async () => {
   const r = await fetch(base + '/..%2Fsrc%2Fserver.js');
   assert.notEqual(r.status, 200);
-  assert.equal((await fetch(base + '/k/demo')).status, 200);
+  assert.equal((await fetch(base + '/k/demo/centro')).status, 200);
 });

@@ -1,10 +1,11 @@
-const slug = location.pathname.split('/').pop();
+const [, , slug, sucursal] = location.pathname.split('/');
+const base = `/api/kiosko/${slug}/${sucursal}`;
 const $ = (id) => document.getElementById(id);
 let cfg = { zona_horaria: 'America/Mexico_City', pide_ubicacion: false };
 
-fetch(`/api/kiosko/${slug}`).then((r) => r.json()).then((c) => {
+fetch(base).then((r) => r.json()).then((c) => {
   if (c.error) { $('empresa').textContent = c.error; $('f').hidden = true; return; }
-  cfg = c; $('empresa').textContent = c.nombre;
+  cfg = c; $('empresa').textContent = `${c.nombre} · ${c.sucursal}`;
 });
 const tick = () => { $('reloj').textContent = new Date().toLocaleTimeString('es-MX', { timeZone: cfg.zona_horaria, hour12: false }); };
 setInterval(tick, 1000); tick();
@@ -19,7 +20,7 @@ $('f').addEventListener('submit', async (ev) => {
   $('btn').disabled = true;
   const res = $('res'); res.hidden = false; res.className = 'res'; res.textContent = 'Registrando…';
   try {
-    const r = await fetch(`/api/kiosko/${slug}/marcar`, {
+    const r = await fetch(`${base}/marcar`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ codigo: $('codigo').value.trim(), pin: $('pin').value, ...(await ubicacion()) }),
     });

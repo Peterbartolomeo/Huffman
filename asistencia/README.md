@@ -3,17 +3,18 @@
 Sistema multiempresa para llevar el control de asistencia. Sin dependencias (solo Node.js ≥ 22.13).
 
 ## Cómo funciona
-- **Kiosco / celular**: cada empresa tiene una liga `https://tu-dominio/k/<slug>`. El empleado escribe su código y PIN; el sistema alterna entrada/salida. Sirve igual en una tablet fija en la entrada o en el celular del empleado (opcional: guardar la ubicación).
+- **Kiosco / celular**: cada sucursal tiene su liga `https://tu-dominio/k/<empresa>/<sucursal>`; cada marcaje guarda en qué sucursal se hizo. El empleado escribe su código y PIN; el sistema alterna entrada/salida. Sirve igual en una tablet fija en la entrada o en el celular del empleado (opcional: guardar la ubicación).
 - **Hora del servidor**: nunca se usa la hora del dispositivo.
 - **Bitácora de solo inserción**: los registros no se editan ni se borran (triggers en la base). Las correcciones y anulaciones son renglones nuevos con motivo y autor.
 - **Cadena de hashes**: cada registro incluye el hash del anterior; `Integridad` en el panel detecta cualquier alteración directa a la base de datos.
+- **Sucursales**: los empleados son de la empresa y pueden marcar en cualquiera; el reporte muestra la sucursal (y `Centro → Norte` si entró en una y salió en otra) y se puede filtrar. Se agregan más desde el panel.
 - **Panel admin**: empleados (alta, cambio de PIN, desactivar — nunca se borran), registros, correcciones, reporte de horas por día y CSV para Excel.
 - **Multiempresa**: todo está aislado por `empresa_id`; una instalación sirve a muchos clientes.
 
 ## Uso
 ```bash
 cd asistencia
-node src/cli.js crear-empresa "Mi Empresa" mi-empresa admin@miempresa.mx "una-clave-larga"
+node src/cli.js crear-empresa "Mi Empresa" mi-empresa admin@miempresa.mx "una-clave-larga" "Centro:centro" "Norte:norte"
 PORT=3000 node src/server.js        # en producción detrás de HTTPS (la cookie es Secure)
 npm test
 ```

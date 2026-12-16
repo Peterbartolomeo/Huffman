@@ -37,12 +37,21 @@ CREATE TABLE IF NOT EXISTS empleados (
   UNIQUE (empresa_id, codigo)
 );
 
+CREATE TABLE IF NOT EXISTS sucursales (
+  id INTEGER PRIMARY KEY,
+  empresa_id INTEGER NOT NULL REFERENCES empresas(id),
+  nombre TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  UNIQUE (empresa_id, slug)
+);
+
 -- Bitácora de SOLO INSERCIÓN. Las correcciones son nuevos renglones.
 CREATE TABLE IF NOT EXISTS registros (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   empresa_id INTEGER NOT NULL REFERENCES empresas(id),
   seq INTEGER NOT NULL,
   empleado_id INTEGER NOT NULL REFERENCES empleados(id),
+  sucursal_id INTEGER NOT NULL REFERENCES sucursales(id),
   tipo TEXT NOT NULL CHECK (tipo IN ('entrada','salida','anulacion')),
   ts TEXT NOT NULL,                 -- UTC ISO-8601
   origen TEXT NOT NULL CHECK (origen IN ('kiosco','correccion')),
