@@ -10,6 +10,11 @@ CREATE TABLE IF NOT EXISTS empresas (
   slug TEXT NOT NULL UNIQUE,
   zona_horaria TEXT NOT NULL DEFAULT 'America/Mexico_City',
   pide_ubicacion INTEGER NOT NULL DEFAULT 0,
+  extra_tope_diario REAL NOT NULL DEFAULT 3,
+  extra_dias_semana INTEGER NOT NULL DEFAULT 3,
+  extra_tope_semanal REAL NOT NULL DEFAULT 9,
+  mult_doble REAL NOT NULL DEFAULT 2,
+  mult_triple REAL NOT NULL DEFAULT 3,
   creada TEXT NOT NULL
 );
 
@@ -33,6 +38,10 @@ CREATE TABLE IF NOT EXISTS empleados (
   codigo TEXT NOT NULL,
   pin_hash TEXT NOT NULL,
   activo INTEGER NOT NULL DEFAULT 1,
+  salario_diario REAL,
+  horas_jornada REAL NOT NULL DEFAULT 8,
+  horas_semana REAL,
+  descanso_min INTEGER NOT NULL DEFAULT 0,
   creado TEXT NOT NULL,
   UNIQUE (empresa_id, codigo)
 );
@@ -75,5 +84,18 @@ BEGIN SELECT RAISE(ABORT, 'registros es de solo insercion'); END;
 export function openDb(file = process.env.DB_FILE || './asistencia.db') {
   const db = new DatabaseSync(file);
   db.exec(SCHEMA);
+  // Migración simple para bases creadas antes de agregar horas extra.
+  const agregar = (tabla, col, def) => {
+    if (!db.prepare(`PRAGMA table_info(${tabla})`).all().some((c) => c.name === col)) db.exec(`ALTER TABLE ${tabla} ADD COLUMN ${col} ${def}`);
+  };
+  agregar('empleados', 'salario_diario', 'REAL');
+  agregar('empleados', 'horas_jornada', 'REAL NOT NULL DEFAULT 8');
+  agregar('empleados', 'horas_semana', 'REAL');
+  agregar('empleados', 'descanso_min', 'INTEGER NOT NULL DEFAULT 0');
+  agregar('empresas', 'extra_tope_diario', 'REAL NOT NULL DEFAULT 3');
+  agregar('empresas', 'extra_dias_semana', 'INTEGER NOT NULL DEFAULT 3');
+  agregar('empresas', 'extra_tope_semanal', 'REAL NOT NULL DEFAULT 9');
+  agregar('empresas', 'mult_doble', 'REAL NOT NULL DEFAULT 2');
+  agregar('empresas', 'mult_triple', 'REAL NOT NULL DEFAULT 3');
   return db;
 }

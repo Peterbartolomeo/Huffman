@@ -17,6 +17,7 @@ const hace = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return d
 const fmt = (iso) => new Date(iso).toLocaleString('es-MX', { timeZone: 'America/Mexico_City', hour12: false });
 const tabla = (cols, filas, fila) => h('table', {}, h('thead', {}, h('tr', {}, cols.map((c) => h('th', {}, c)))), h('tbody', {}, filas.map(fila)));
 
+const dinero = (n) => n == null ? '—' : n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' });
 const selSucursal = (sucs, todas = true) => h('select', {}, todas ? h('option', { value: '' }, 'Todas las sucursales') : null, sucs.map((s) => h('option', { value: s.id }, s.nombre)));
 
 async function vSucursales(empresaSlug) {
@@ -46,7 +47,7 @@ function login(msg) {
 async function inicio() {
   const yo = await api('yo'); if (!yo) return;
   const cont = h('div');
-  const tabs = { Empleados: vEmpleados, Sucursales: () => vSucursales(yo.empresa.slug), Registros: vRegistros, Reporte: vReporte, Integridad: vIntegridad };
+  const tabs = { Empleados: vEmpleados, Sucursales: () => vSucursales(yo.empresa.slug), Registros: vRegistros, Reporte: vReporte, 'Horas extra': vExtras, Integridad: vIntegridad };
   const nav = h('div', { class: 'row tabs' });
   const ir = async (n) => { [...nav.children].forEach((b) => b.classList.toggle('on', b.textContent === n)); cont.replaceChildren(await tabs[n]()); };
   Object.keys(tabs).forEach((n) => nav.append(h('button', { onclick: () => ir(n) }, n)));
@@ -62,13 +63,22 @@ async function vEmpleados() {
   const msg = h('p');
   const f = h('form', { class: 'row', onsubmit: async (e) => {
     e.preventDefault();
-    try { await api('empleados', 'POST', { nombre: f.nombre.value, codigo: f.codigo.value, pin: f.pin.value }); inicio(); }
+    try { await api('empleados', 'POST', { nombre: f.nombre.value, codigo: f.codigo.value, pin: f.pin.value, salario_diario: f.salario.value, horas_jornada: f.jornada.value || 8, descanso_min: f.descanso.value || 0 }); inicio(); }
     catch (x) { msg.className = 'err'; msg.textContent = x.message; } } },
     h('input', { name: 'nombre', placeholder: 'Nombre completo', required: '' }), h('input', { name: 'codigo', placeholder: 'Código', size: 8, required: '' }),
-    h('input', { name: 'pin', placeholder: 'PIN (4-8 dígitos)', inputmode: 'numeric', size: 14, required: '' }), h('button', {}, 'Agregar'));
+    h('input', { name: 'pin', placeholder: 'PIN (4-8 dígitos)', inputmode: 'numeric', size: 14, required: '' }),
+    h('input', { name: 'salario', type: 'number', step: '0.01', min: '1', placeholder: 'Salario diario $', size: 12 }),
+    h('input', { name: 'jornada', type: 'number', step: '0.5', min: '1', max: '12', placeholder: 'Horas/día (8)', size: 10 }),
+    h('input', { name: 'descanso', type: 'number', min: '0', max: '240', placeholder: 'Descanso no pagado (min)', size: 14 }), h('button', {}, 'Agregar'));
   return h('div', { class: 'card' }, h('h2', {}, 'Empleados'), f, msg,
-    tabla(['Código', 'Nombre', 'Estado', ''], lista, (e) => h('tr', {}, h('td', {}, e.codigo), h('td', {}, e.nombre), h('td', {}, e.activo ? 'Activo' : 'Inactivo'),
+    tabla(['Código', 'Nombre', 'Salario diario', 'Jornada', 'Estado', ''], lista, (e) => h('tr', {}, h('td', {}, e.codigo), h('td', {}, e.nombre),
+      h('td', {}, e.salario_diario ? dinero(e.salario_diario) : h('span', { class: 'err' }, 'Falta')), h('td', {}, `${e.horas_jornada} h/día${e.descanso_min ? ` · ${e.descanso_min} min descanso` : ''}`), h('td', {}, e.activo ? 'Activo' : 'Inactivo'),
       h('td', {},
+        h('button', { class: 'sec', onclick: async () => {
+          const salario = prompt(`Salario diario de ${e.nombre} (pesos)`, e.salario_diario ?? ''); if (salario === null) return;
+          const jornada = prompt('Horas de la jornada diaria', e.horas_jornada); if (jornada === null) return;
+          const descanso = prompt('Minutos de descanso NO pagado por día (0 si no hay)', e.descanso_min); if (descanso === null) return;
+          try { await api(`empleados/${e.id}/laboral`, 'POST', { salario_diario: salario, horas_jornada: jornada, horas_semana: e.horas_semana, descanso_min: descanso }); inicio(); } catch (x) { alert(x.message); } } }, 'Salario/jornada'), ' ',
         h('button', { class: 'sec', onclick: async () => { const pin = prompt(`Nuevo PIN para ${e.nombre}`); if (pin) { try { await api(`empleados/${e.id}/pin`, 'POST', { pin }); alert('PIN actualizado'); } catch (x) { alert(x.message); } } } }, 'Cambiar PIN'), ' ',
         h('button', { class: 'sec', onclick: async () => { await api(`empleados/${e.id}/activo`, 'POST', { activo: !e.activo }); inicio(); } }, e.activo ? 'Desactivar' : 'Activar')))));
 }
@@ -114,6 +124,38 @@ async function vReporte() {
   return h('div', { class: 'card' }, h('h2', {}, 'Reporte de horas'),
     h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta, fsuc,
       h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/reporte?formato=csv&desde=${desde.value}&hasta=${hasta.value}&sucursal_id=${fsuc.value}`; } }, 'Descargar CSV (Excel)')), out);
+}
+
+async function vExtras() {
+  const lunes = () => { const d = new Date(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7) - 7); return d.toLocaleDateString('en-CA'); };
+  const desde = h('input', { type: 'date', value: lunes() }), hasta = h('input', { type: 'date', value: hoy() });
+  const out = h('div'), cfgBox = h('div');
+  const cargar = async () => {
+    const r = await api(`horas-extra?desde=${desde.value}&hasta=${hasta.value}`);
+    const t = r.totales;
+    out.replaceChildren(
+      h('div', { class: 'row' }, h('b', {}, `Costo total de horas extra: ${dinero(t.costo_extra)}`),
+        h('span', { class: 'mut' }, `${t.horas_extra} h extra (${t.horas_dobles} h al ×${r.config.mult_doble}, ${t.horas_triples} h al ×${r.config.mult_triple})`),
+        t.sin_salario ? h('span', { class: 'err' }, `${t.sin_salario} semana(s) sin salario capturado`) : null),
+      tabla(['Semana', 'Empleado', 'Trabajadas', 'Extra', 'Dobles', 'Triples', 'Costo', 'Alertas'], r.filas, (f) => h('tr', {},
+        h('td', {}, `${f.semana_inicio} → ${f.semana_fin}`), h('td', {}, f.nombre), h('td', {}, f.horas_trabajadas), h('td', {}, f.horas_extra),
+        h('td', {}, f.horas_dobles), h('td', { class: f.horas_triples ? 'err' : '' }, f.horas_triples), h('td', {}, dinero(f.costo_extra)),
+        h('td', { class: f.alertas.length ? 'err' : 'mut' }, f.alertas.join(' · ') || '—'))));
+  };
+  const c = await api('config-extra');
+  const campos = [['extra_tope_diario', 'Máx. horas extra por día'], ['extra_dias_semana', 'Máx. días con extra por semana'], ['extra_tope_semanal', 'Horas extra semanales al doble (después, triple)'], ['mult_doble', 'Multiplicador doble'], ['mult_triple', 'Multiplicador triple']];
+  const fc = h('form', { class: 'row', onsubmit: async (e) => {
+    e.preventDefault();
+    try { await api('config-extra', 'POST', Object.fromEntries(campos.map(([k]) => [k, fc[k].value]))); alert('Configuración guardada'); cargar(); } catch (x) { alert(x.message); } } },
+    campos.map(([k, et]) => h('label', { class: 'mut' }, et, ' ', h('input', { name: k, type: 'number', step: '0.5', value: c[k], style: 'width:80px' }))), h('button', {}, 'Guardar límites'));
+  cfgBox.append(h('details', {}, h('summary', {}, 'Límites legales (configurables)'),
+    h('p', { class: 'mut' }, 'Valores por defecto: 3 h extra por día, 3 días por semana, 9 h semanales al doble y el excedente al triple. Confírmalos con tu abogado o contador, porque la reforma puede cambiarlos.'), fc));
+  desde.onchange = hasta.onchange = cargar; cargar();
+  return h('div', { class: 'card' }, h('h2', {}, 'Horas extra y costo'),
+    h('p', { class: 'mut' }, 'Se calcula por semana (lunes a domingo) con las horas registradas. Una semana siempre se muestra completa. El costo es el pago total de las horas extra (no incluye cuotas patronales).'),
+    h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta,
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/horas-extra?formato=csv&desde=${desde.value}&hasta=${hasta.value}`; } }, 'Descargar CSV (Excel)')),
+    cfgBox, out);
 }
 
 async function vIntegridad() {

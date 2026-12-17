@@ -80,6 +80,17 @@ export function crearServidor(db = openDb()) {
         if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/activo$/)) && req.method === 'POST') { svc.setActivo(eid, +m[1], (await leerJson(req)).activo); return json(res, 200, { ok: true }); }
         if (p === '/api/admin/sucursales' && req.method === 'GET') return json(res, 200, svc.listarSucursales(eid));
         if (p === '/api/admin/sucursales' && req.method === 'POST') return json(res, 201, { id: svc.crearSucursal(eid, await leerJson(req)) });
+        if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/laboral$/)) && req.method === 'POST') { svc.actualizarLaboral(eid, +m[1], await leerJson(req)); return json(res, 200, { ok: true }); }
+        if (p === '/api/admin/config-extra' && req.method === 'GET') return json(res, 200, svc.configExtra(eid));
+        if (p === '/api/admin/config-extra' && req.method === 'POST') return json(res, 200, svc.guardarConfigExtra(eid, await leerJson(req)));
+        if (p === '/api/admin/horas-extra' && req.method === 'GET') {
+          const r = svc.horasExtra(eid, q);
+          if (q.formato === 'csv') {
+            res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="horas_extra_${q.desde}_${q.hasta}.csv"`, ...HEADERS });
+            return res.end(csv(r.filas.map((f) => ({ ...f, alertas: f.alertas.join(' | ') }))));
+          }
+          return json(res, 200, r);
+        }
         if (p === '/api/admin/registros' && req.method === 'GET') return json(res, 200, svc.listarRegistros(eid, q));
         if (p === '/api/admin/correcciones' && req.method === 'POST') return json(res, 201, svc.corregir(eid, admin.email, await leerJson(req)));
         if (p === '/api/admin/anulaciones' && req.method === 'POST') return json(res, 201, svc.anular(eid, admin.email, await leerJson(req)));

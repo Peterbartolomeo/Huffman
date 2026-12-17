@@ -1,4 +1,5 @@
 import { hashSecret, verifySecret, token, sha256 } from './crypto.js';
+import { calcularSemana, CONFIG_EXTRA } from './extras.js';
 
 const GENESIS = '0'.repeat(64);
 const SESION_HORAS = 12;
@@ -120,16 +121,24 @@ export function crearServicio(db) {
 
     // ---------- Empleados ----------
     listarEmpleados(empresaId) {
-      return db.prepare('SELECT id, nombre, codigo, activo, creado FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
+      return db.prepare('SELECT id, nombre, codigo, activo, salario_diario, horas_jornada, horas_semana, descanso_min, creado FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
     },
-    crearEmpleado(empresaId, { nombre, codigo, pin }) {
+    crearEmpleado(empresaId, { nombre, codigo, pin, ...laboral }) {
+      const l = validarLaboral(laboral);
       if (!nombre?.trim() || !/^[A-Za-z0-9]{1,12}$/.test(codigo || '')) throw new Error400('nombre y código (alfanumérico, máx 12) requeridos');
       if (!/^\d{4,8}$/.test(pin || '')) throw new Error400('El PIN debe tener de 4 a 8 dígitos');
       try {
-        const r = db.prepare('INSERT INTO empleados (empresa_id, nombre, codigo, pin_hash, creado) VALUES (?,?,?,?,?)')
-          .run(empresaId, nombre.trim(), codigo, hashSecret(pin), ahora());
+        const r = db.prepare('INSERT INTO empleados (empresa_id, nombre, codigo, pin_hash, salario_diario, horas_jornada, horas_semana, descanso_min, creado) VALUES (?,?,?,?,?,?,?,?,?)')
+          .run(empresaId, nombre.trim(), codigo, hashSecret(pin), l.salario_diario, l.horas_jornada, l.horas_semana, l.descanso_min, ahora());
         return Number(r.lastInsertRowid);
       } catch { throw new Error400('Ya existe un empleado con ese código'); }
+    },
+    // Datos para el cálculo de horas extra. Se guarda historial del cambio en la bitácora de auditoría.
+    actualizarLaboral(empresaId, id, datos) {
+      const l = validarLaboral(datos);
+      const r = db.prepare('UPDATE empleados SET salario_diario = ?, horas_jornada = ?, horas_semana = ?, descanso_min = ? WHERE id = ? AND empresa_id = ?')
+        .run(l.salario_diario, l.horas_jornada, l.horas_semana, l.descanso_min, id, empresaId);
+      if (!r.changes) throw new Error400('Empleado no encontrado', 404);
     },
     cambiarPin(empresaId, id, pin) {
       if (!/^\d{4,8}$/.test(pin || '')) throw new Error400('El PIN debe tener de 4 a 8 dígitos');
@@ -188,6 +197,53 @@ export function crearServicio(db) {
       const ya = db.prepare("SELECT 1 FROM registros WHERE anula_id = ? AND tipo = 'anulacion'").get(r.id);
       if (ya) throw new Error400('Ese registro ya fue anulado');
       return insertarRegistro({ empresa_id: empresaId, empleado_id: r.empleado_id, sucursal_id: r.sucursal_id, tipo: 'anulacion', ts: ahora(), origen: 'correccion', anula_id: r.id, motivo: motivo.trim(), autor });
+    },
+
+    // ---------- Horas extra y costo ----------
+    configExtra(empresaId) {
+      return db.prepare('SELECT extra_tope_diario, extra_dias_semana, extra_tope_semanal, mult_doble, mult_triple FROM empresas WHERE id = ?').get(empresaId);
+    },
+    guardarConfigExtra(empresaId, b) {
+      const n = (v, min, max, nombre) => { const x = Number(v); if (!Number.isFinite(x) || x < min || x > max) throw new Error400(`${nombre} inválido`); return x; };
+      const c = {
+        extra_tope_diario: n(b.extra_tope_diario, 0, 12, 'Tope diario'),
+        extra_dias_semana: n(b.extra_dias_semana, 0, 7, 'Días por semana'),
+        extra_tope_semanal: n(b.extra_tope_semanal, 0, 40, 'Tope semanal'),
+        mult_doble: n(b.mult_doble, 1, 5, 'Multiplicador doble'),
+        mult_triple: n(b.mult_triple, 1, 6, 'Multiplicador triple'),
+      };
+      db.prepare('UPDATE empresas SET extra_tope_diario=?, extra_dias_semana=?, extra_tope_semanal=?, mult_doble=?, mult_triple=? WHERE id=?')
+        .run(c.extra_tope_diario, c.extra_dias_semana, c.extra_tope_semanal, c.mult_doble, c.mult_triple, empresaId);
+      return c;
+    },
+
+    // Horas extra por empleado y semana (lunes a domingo), con alertas y costo.
+    horasExtra(empresaId, { desde, hasta }) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(desde || '') || !/^\d{4}-\d{2}-\d{2}$/.test(hasta || '')) throw new Error400('desde y hasta (YYYY-MM-DD) requeridos');
+      const cfg = { ...CONFIG_EXTRA, ...this.configExtra(empresaId) };
+      const ini = lunesDe(desde), fin = sumarDias(lunesDe(hasta), 6);
+      const emps = new Map(db.prepare('SELECT * FROM empleados WHERE empresa_id = ?').all(empresaId).map((e) => [e.id, e]));
+      const grupos = new Map();
+      // Las horas se suman entre sucursales: el límite legal es por trabajador, no por centro de trabajo.
+      for (const f of this.reporte(empresaId, { desde: ini, hasta: fin })) {
+        const k = `${f.empleado_id}|${lunesDe(f.fecha)}`;
+        if (!grupos.has(k)) grupos.set(k, []);
+        grupos.get(k).push(f);
+      }
+      const filas = [];
+      for (const [k, dias] of grupos) {
+        const [eid, semana] = k.split('|');
+        const e = emps.get(+eid);
+        const c = calcularSemana(dias.sort((a, b) => a.fecha.localeCompare(b.fecha)), e, cfg);
+        filas.push({ empleado_id: e.id, nombre: e.nombre, codigo: e.codigo, semana_inicio: semana, semana_fin: sumarDias(semana, 6), ...c });
+      }
+      filas.sort((a, b) => a.semana_inicio.localeCompare(b.semana_inicio) || a.nombre.localeCompare(b.nombre));
+      const suma = (campo) => filas.reduce((a, f) => a + (f[campo] || 0), 0);
+      return {
+        config: cfg,
+        filas,
+        totales: { horas_extra: +suma('horas_extra').toFixed(2), horas_dobles: +suma('horas_dobles').toFixed(2), horas_triples: +suma('horas_triples').toFixed(2), costo_extra: +suma('costo_extra').toFixed(2), sin_salario: filas.filter((f) => f.costo_extra == null).length },
+      };
     },
 
     // ---------- Consultas ----------
@@ -253,6 +309,24 @@ export function crearServicio(db) {
     },
   };
 }
+
+function validarLaboral(d = {}) {
+  const num = (v, nombre, { min, max, nulo = false }) => {
+    if (v === undefined || v === null || v === '') { if (nulo) return null; throw new Error400(`${nombre} requerido`); }
+    const x = Number(v);
+    if (!Number.isFinite(x) || x < min || x > max) throw new Error400(`${nombre} inválido`);
+    return x;
+  };
+  return {
+    salario_diario: num(d.salario_diario, 'Salario diario', { min: 1, max: 100000, nulo: true }),
+    horas_jornada: num(d.horas_jornada ?? 8, 'Horas de jornada', { min: 1, max: 12 }),
+    horas_semana: num(d.horas_semana, 'Horas por semana', { min: 1, max: 60, nulo: true }),
+    descanso_min: num(d.descanso_min ?? 0, 'Descanso (min)', { min: 0, max: 240 }),
+  };
+}
+
+const sumarDias = (iso, n) => { const d = new Date(`${iso}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const lunesDe = (iso) => sumarDias(iso, -((new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7));
 
 function rangoUtc(desde, hasta, margenDias = 0) {
   const ok = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s || '');

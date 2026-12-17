@@ -87,6 +87,35 @@ test('sucursales: alta, marcaje en otra sucursal y sucursal inexistente', async 
   assert.equal((await adm('correcciones', 'POST', { empleado_id: 1, sucursal_id: 999, tipo: 'entrada', ts: new Date(Date.now() - 1000).toISOString(), motivo: 'x' })).status, 404);
 });
 
+test('horas extra por API: costo semanal con salario del empleado', async () => {
+  assert.equal((await adm('empleados', 'POST', { nombre: 'Juan Pérez', codigo: '201', pin: '5555', salario_diario: 400, horas_jornada: 8, horas_semana: 48 })).status, 201);
+  const emps = await (await adm('empleados')).json();
+  const juan = emps.find((e) => e.codigo === '201');
+  assert.equal(juan.salario_diario, 400);
+  // Semana fija (lun 2026-11-02 a vie 2026-11-06): 5 días de 10 h. Entrada 08:00 local (14:00Z), salida 18:00 local (00:00Z).
+  for (const d of ['02', '03', '04', '05', '06']) {
+    const ent = new Date(`2026-11-${d}T14:00:00Z`), sal = new Date(ent.getTime() + 10 * 3600e3);
+    await adm('correcciones', 'POST', { empleado_id: juan.id, sucursal_id: 1, tipo: 'entrada', ts: ent.toISOString(), motivo: 'prueba' });
+    await adm('correcciones', 'POST', { empleado_id: juan.id, sucursal_id: 1, tipo: 'salida', ts: sal.toISOString(), motivo: 'prueba' });
+  }
+  const r = await (await adm('horas-extra?desde=2026-11-02&hasta=2026-11-08')).json();
+  const f = r.filas.find((x) => x.codigo === '201');
+  assert.equal(f.horas_trabajadas, 50); assert.equal(f.horas_extra, 10);
+  assert.equal(f.horas_dobles, 9); assert.equal(f.horas_triples, 1);
+  assert.equal(f.costo_extra, 1050);
+  assert.ok(r.totales.costo_extra >= 1050);
+
+  // cambiar el salario cambia el costo; los límites se pueden configurar
+  assert.equal((await adm(`empleados/${juan.id}/laboral`, 'POST', { salario_diario: 800, horas_jornada: 8, horas_semana: 48 })).status, 200);
+  assert.equal((await (await adm('horas-extra?desde=2026-11-02&hasta=2026-11-08')).json()).filas.find((x) => x.codigo === '201').costo_extra, 2100);
+  assert.equal((await adm('config-extra', 'POST', { extra_tope_diario: 3, extra_dias_semana: 3, extra_tope_semanal: 12, mult_doble: 2, mult_triple: 3 })).status, 200);
+  assert.equal((await (await adm('horas-extra?desde=2026-11-02&hasta=2026-11-08')).json()).filas.find((x) => x.codigo === '201').horas_triples, 0);
+  assert.equal((await adm('config-extra', 'POST', { extra_tope_semanal: -1 })).status, 400);
+  assert.equal((await adm(`empleados/${juan.id}/laboral`, 'POST', { salario_diario: -5 })).status, 400);
+  const csv = await adm('horas-extra?desde=2026-11-02&hasta=2026-11-08&formato=csv');
+  assert.match(csv.headers.get('content-type'), /text\/csv/);
+});
+
 test('exporta CSV', async () => {
   const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' });
   const r = await adm(`reporte?formato=csv&desde=2020-01-01&hasta=${hoy}`);
