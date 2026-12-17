@@ -41,13 +41,13 @@ function login(msg) {
     h('form', { onsubmit: async (e) => { e.preventDefault(); try { await api('login', 'POST', { email: e.target.email.value, password: e.target.password.value }); inicio(); } catch (x) { login(x.message); } } },
       h('div', { class: 'row' }, h('input', { name: 'email', type: 'email', placeholder: 'Correo', required: '' })),
       h('div', { class: 'row' }, h('input', { name: 'password', type: 'password', placeholder: 'Contraseña', required: '' })),
-      h('button', {}, 'Entrar'), msg ? h('p', { class: 'err' }, msg) : null)));
+      h('button', {}, 'Entrar'), ' ', h('a', { href: '/registro', style: 'margin-left:12px' }, 'Crear cuenta'), msg ? h('p', { class: 'err' }, msg) : null)));
 }
 
 async function inicio() {
   const yo = await api('yo'); if (!yo) return;
   const cont = h('div');
-  const tabs = { Empleados: vEmpleados, Sucursales: () => vSucursales(yo.empresa.slug), Registros: vRegistros, Reporte: vReporte, 'Horas extra': vExtras, Integridad: vIntegridad };
+  const tabs = { Empleados: vEmpleados, Sucursales: () => vSucursales(yo.empresa.slug), Registros: vRegistros, Reporte: vReporte, 'Horas extra': vExtras, Checadores: vDispositivos, Integridad: vIntegridad };
   const nav = h('div', { class: 'row tabs' });
   const ir = async (n) => { [...nav.children].forEach((b) => b.classList.toggle('on', b.textContent === n)); cont.replaceChildren(await tabs[n]()); };
   Object.keys(tabs).forEach((n) => nav.append(h('button', { onclick: () => ir(n) }, n)));
@@ -71,14 +71,17 @@ async function vEmpleados() {
     h('input', { name: 'jornada', type: 'number', step: '0.5', min: '1', max: '12', placeholder: 'Horas/día (8)', size: 10 }),
     h('input', { name: 'descanso', type: 'number', min: '0', max: '240', placeholder: 'Descanso no pagado (min)', size: 14 }), h('button', {}, 'Agregar'));
   return h('div', { class: 'card' }, h('h2', {}, 'Empleados'), f, msg,
-    tabla(['Código', 'Nombre', 'Salario diario', 'Jornada', 'Estado', ''], lista, (e) => h('tr', {}, h('td', {}, e.codigo), h('td', {}, e.nombre),
-      h('td', {}, e.salario_diario ? dinero(e.salario_diario) : h('span', { class: 'err' }, 'Falta')), h('td', {}, `${e.horas_jornada} h/día${e.descanso_min ? ` · ${e.descanso_min} min descanso` : ''}`), h('td', {}, e.activo ? 'Activo' : 'Inactivo'),
+    tabla(['Código', 'Nombre', 'Salario diario', 'Jornada', 'ID en checador', 'Estado', ''], lista, (e) => h('tr', {}, h('td', {}, e.codigo), h('td', {}, e.nombre),
+      h('td', {}, e.salario_diario ? dinero(e.salario_diario) : h('span', { class: 'err' }, 'Falta')), h('td', {}, `${e.horas_jornada} h/día${e.descanso_min ? ` · ${e.descanso_min} min descanso` : ''}`), h('td', { class: 'mut' }, e.id_biometrico || `${e.codigo} (igual al código)`), h('td', {}, e.activo ? 'Activo' : 'Inactivo'),
       h('td', {},
         h('button', { class: 'sec', onclick: async () => {
           const salario = prompt(`Salario diario de ${e.nombre} (pesos)`, e.salario_diario ?? ''); if (salario === null) return;
           const jornada = prompt('Horas de la jornada diaria', e.horas_jornada); if (jornada === null) return;
           const descanso = prompt('Minutos de descanso NO pagado por día (0 si no hay)', e.descanso_min); if (descanso === null) return;
           try { await api(`empleados/${e.id}/laboral`, 'POST', { salario_diario: salario, horas_jornada: jornada, horas_semana: e.horas_semana, descanso_min: descanso }); inicio(); } catch (x) { alert(x.message); } } }, 'Salario/jornada'), ' ',
+        h('button', { class: 'sec', onclick: async () => {
+          const v = prompt(`ID de ${e.nombre} en el checador de huella/rostro.\nDeja vacío para usar su código (${e.codigo}).`, e.id_biometrico ?? ''); if (v === null) return;
+          try { await api(`empleados/${e.id}/id-biometrico`, 'POST', { id_biometrico: v }); inicio(); } catch (x) { alert(x.message); } } }, 'ID checador'), ' ',
         h('button', { class: 'sec', onclick: async () => { const pin = prompt(`Nuevo PIN para ${e.nombre}`); if (pin) { try { await api(`empleados/${e.id}/pin`, 'POST', { pin }); alert('PIN actualizado'); } catch (x) { alert(x.message); } } } }, 'Cambiar PIN'), ' ',
         h('button', { class: 'sec', onclick: async () => { await api(`empleados/${e.id}/activo`, 'POST', { activo: !e.activo }); inicio(); } }, e.activo ? 'Desactivar' : 'Activar')))));
 }
@@ -154,8 +157,39 @@ async function vExtras() {
   return h('div', { class: 'card' }, h('h2', {}, 'Horas extra y costo'),
     h('p', { class: 'mut' }, 'Se calcula por semana (lunes a domingo) con las horas registradas. Una semana siempre se muestra completa. El costo es el pago total de las horas extra (no incluye cuotas patronales).'),
     h('div', { class: 'row' }, 'Del ', desde, ' al ', hasta,
-      h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/horas-extra?formato=csv&desde=${desde.value}&hasta=${hasta.value}`; } }, 'Descargar CSV (Excel)')),
+      h('button', { onclick: () => { location.href = `/api/admin/excel?desde=${desde.value}&hasta=${hasta.value}`; } }, 'Descargar Excel (.xlsx)'), ' ',
+      h('a', { href: '#', onclick: (e) => { e.preventDefault(); location.href = `/api/admin/horas-extra?formato=csv&desde=${desde.value}&hasta=${hasta.value}`; } }, 'CSV')),
     cfgBox, out);
+}
+
+async function vDispositivos() {
+  const [lista, sucs] = await Promise.all([api('dispositivos'), api('sucursales')]);
+  const aviso = h('div');
+  const mostrarToken = (token, nombre) => aviso.replaceChildren(h('div', { class: 'card', style: 'border-color:#0b6e4f' },
+    h('b', {}, `Token de "${nombre}" — cópialo ahora, no se vuelve a mostrar`), h('pre', { style: 'white-space:pre-wrap;word-break:break-all;background:#f4f6f8;padding:8px;border-radius:8px' }, token),
+    h('p', { class: 'mut' }, `Prueba de conexión: curl -H "Authorization: Bearer ${token}" ${location.origin}/api/dispositivos/ping`),
+    h('p', { class: 'mut' }, 'Documentación para el instalador del equipo: ver API_DISPOSITIVOS.md.')));
+  const fsuc = h('select', { name: 'sucursal_id' }, sucs.map((x) => h('option', { value: x.id }, x.nombre)));
+  const ftipo = h('select', { name: 'tipo' }, ['huella', 'facial', 'tarjeta', 'otro'].map((t) => h('option', { value: t }, t)));
+  const fn = h('input', { placeholder: 'Nombre (ej. Huella entrada Centro)', required: '', size: 30 });
+  const f = h('form', { class: 'row', onsubmit: async (e) => {
+    e.preventDefault();
+    try { const d = await api('dispositivos', 'POST', { nombre: fn.value, sucursal_id: +fsuc.value, tipo: ftipo.value }); mostrarToken(d.token, fn.value); fn.value = ''; recargar(); } catch (x) { alert(x.message); } } },
+    fn, fsuc, ftipo, h('button', {}, 'Agregar checador'));
+  const cuerpo = h('div');
+  const recargar = async () => {
+    const l = await api('dispositivos');
+    cuerpo.replaceChildren(tabla(['Checador', 'Sucursal', 'Tipo', 'Último contacto', 'Hora del equipo', 'Marcajes', 'Estado', ''], l, (d) => h('tr', {},
+      h('td', {}, d.nombre), h('td', {}, d.sucursal), h('td', {}, d.tipo), h('td', {}, d.ultimo_contacto ? fmt(d.ultimo_contacto) : 'Nunca'),
+      h('td', { class: d.deriva_seg != null && Math.abs(d.deriva_seg) > 120 ? 'err' : 'mut' }, d.deriva_seg == null ? '—' : Math.abs(d.deriva_seg) > 120 ? `Desfasado ${d.deriva_seg} s: ajústalo` : 'Correcta'),
+      h('td', {}, d.eventos), h('td', {}, d.activo ? 'Activo' : 'Desactivado'),
+      h('td', {}, h('button', { class: 'sec', onclick: async () => { if (confirm('Se generará un token nuevo y el actual dejará de funcionar. ¿Continuar?')) { const t = await api(`dispositivos/${d.id}/token`, 'POST', {}); mostrarToken(t.token, d.nombre); } } }, 'Nuevo token'), ' ',
+        h('button', { class: 'sec', onclick: async () => { await api(`dispositivos/${d.id}/activo`, 'POST', { activo: !d.activo }); recargar(); } }, d.activo ? 'Desactivar' : 'Activar')))));
+  };
+  recargar();
+  return h('div', {}, aviso, h('div', { class: 'card' }, h('h2', {}, 'Checadores de huella o rostro'),
+    h('p', { class: 'mut' }, 'Cada equipo envía sus marcajes por API con su propio token. Registra a cada empleado en el equipo con su mismo código (o indica su ID en la pestaña Empleados) y el marcaje se vincula solo, con la misma bitácora inalterable y el cálculo de horas extra.'),
+    f, cuerpo));
 }
 
 async function vIntegridad() {

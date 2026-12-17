@@ -1,5 +1,7 @@
+import { randomInt } from 'node:crypto';
 import { hashSecret, verifySecret, token, sha256 } from './crypto.js';
 import { calcularSemana, CONFIG_EXTRA } from './extras.js';
+import { crearXlsx } from './xlsx.js';
 
 const GENESIS = '0'.repeat(64);
 const SESION_HORAS = 12;
@@ -18,6 +20,8 @@ function calcularHash(r) {
   return sha256([
     r.hash_prev, r.seq, r.empresa_id, r.empleado_id, r.sucursal_id, r.tipo, r.ts, r.origen,
     r.anula_id ?? '', r.motivo ?? '', r.autor ?? '', r.lat ?? '', r.lon ?? '',
+    // Los registros de checador incluyen su origen en la cadena; los demás conservan el formato original.
+    ...(r.dispositivo_id != null ? [`d${r.dispositivo_id}`, r.ref_externa ?? '', r.ts_recepcion ?? ''] : []),
   ].join('|'));
 }
 
@@ -31,11 +35,11 @@ export function crearServicio(db) {
       const row = { ...r, seq: (last?.seq ?? 0) + 1, hash_prev: last?.hash ?? GENESIS };
       row.hash = calcularHash(row);
       const info = db.prepare(`INSERT INTO registros
-        (empresa_id, seq, empleado_id, sucursal_id, tipo, ts, origen, anula_id, motivo, autor, lat, lon, hash_prev, hash)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        (empresa_id, seq, empleado_id, sucursal_id, tipo, ts, origen, anula_id, motivo, autor, lat, lon, dispositivo_id, ref_externa, ts_recepcion, hash_prev, hash)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         row.empresa_id, row.seq, row.empleado_id, row.sucursal_id, row.tipo, row.ts, row.origen,
         row.anula_id ?? null, row.motivo ?? null, row.autor ?? null, row.lat ?? null, row.lon ?? null,
-        row.hash_prev, row.hash);
+        row.dispositivo_id ?? null, row.ref_externa ?? null, row.ts_recepcion ?? null, row.hash_prev, row.hash);
       db.exec('COMMIT');
       return { ...row, id: Number(info.lastInsertRowid) };
     } catch (e) { db.exec('ROLLBACK'); throw e; }
@@ -69,6 +73,18 @@ export function crearServicio(db) {
         db.exec('COMMIT');
         return Number(e.lastInsertRowid);
       } catch (err) { db.exec('ROLLBACK'); throw new Error400('slug o email ya existen'); }
+    },
+
+    // Alta pública de una empresa nueva (autoservicio). El slug se genera a partir del nombre.
+    registrarEmpresa({ nombre, email, password }) {
+      if (!nombre?.trim() || nombre.length > 80) throw new Error400('Nombre de empresa requerido');
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email || '')) throw new Error400('Correo inválido');
+      if (db.prepare('SELECT 1 FROM admins WHERE email = ?').get(email.toLowerCase())) throw new Error400('Ya existe una cuenta con ese correo');
+      const base = nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'empresa';
+      let slug = base.length >= 3 ? base : `${base}-mx`;
+      while (db.prepare('SELECT 1 FROM empresas WHERE slug = ?').get(slug)) slug = `${base}-${randomInt(1000, 9999)}`.slice(0, 40);
+      const id = this.crearEmpresa({ nombre: nombre.trim(), slug, email, password });
+      return { id, slug };
     },
 
     empresaPorSlug(slug) {
@@ -121,7 +137,7 @@ export function crearServicio(db) {
 
     // ---------- Empleados ----------
     listarEmpleados(empresaId) {
-      return db.prepare('SELECT id, nombre, codigo, activo, salario_diario, horas_jornada, horas_semana, descanso_min, creado FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
+      return db.prepare('SELECT id, nombre, codigo, activo, salario_diario, horas_jornada, horas_semana, descanso_min, id_biometrico, creado FROM empleados WHERE empresa_id = ? ORDER BY nombre').all(empresaId);
     },
     crearEmpleado(empresaId, { nombre, codigo, pin, ...laboral }) {
       const l = validarLaboral(laboral);
@@ -197,6 +213,146 @@ export function crearServicio(db) {
       const ya = db.prepare("SELECT 1 FROM registros WHERE anula_id = ? AND tipo = 'anulacion'").get(r.id);
       if (ya) throw new Error400('Ese registro ya fue anulado');
       return insertarRegistro({ empresa_id: empresaId, empleado_id: r.empleado_id, sucursal_id: r.sucursal_id, tipo: 'anulacion', ts: ahora(), origen: 'correccion', anula_id: r.id, motivo: motivo.trim(), autor });
+    },
+
+    // ---------- Checadores externos (huella, rostro...) ----------
+    listarDispositivos(empresaId) {
+      return db.prepare(`SELECT d.id, d.nombre, d.tipo, d.activo, d.ultimo_contacto, d.deriva_seg, d.sucursal_id, s.nombre AS sucursal,
+          (SELECT COUNT(*) FROM registros r WHERE r.dispositivo_id = d.id) AS eventos
+        FROM dispositivos d JOIN sucursales s ON s.id = d.sucursal_id WHERE d.empresa_id = ? ORDER BY d.nombre`).all(empresaId);
+    },
+    crearDispositivo(empresaId, { nombre, sucursal_id, tipo = 'huella' }) {
+      if (!nombre?.trim()) throw new Error400('Nombre requerido');
+      if (!['huella', 'facial', 'tarjeta', 'otro'].includes(tipo)) throw new Error400('Tipo inválido');
+      if (!db.prepare('SELECT 1 FROM sucursales WHERE id = ? AND empresa_id = ?').get(sucursal_id, empresaId)) throw new Error400('Sucursal no encontrada', 404);
+      const t = `ck_${token()}`;
+      const r = db.prepare('INSERT INTO dispositivos (empresa_id, sucursal_id, nombre, tipo, token_hash, creado) VALUES (?,?,?,?,?,?)')
+        .run(empresaId, sucursal_id, nombre.trim(), tipo, sha256(t), ahora());
+      return { id: Number(r.lastInsertRowid), token: t };   // el token solo se muestra esta vez
+    },
+    rotarTokenDispositivo(empresaId, id) {
+      const t = `ck_${token()}`;
+      const r = db.prepare('UPDATE dispositivos SET token_hash = ? WHERE id = ? AND empresa_id = ?').run(sha256(t), id, empresaId);
+      if (!r.changes) throw new Error400('Dispositivo no encontrado', 404);
+      return { token: t };
+    },
+    setDispositivoActivo(empresaId, id, activo) {
+      const r = db.prepare('UPDATE dispositivos SET activo = ? WHERE id = ? AND empresa_id = ?').run(activo ? 1 : 0, id, empresaId);
+      if (!r.changes) throw new Error400('Dispositivo no encontrado', 404);
+    },
+    dispositivoPorToken(t, ip = '') {
+      const key = `tok:${ip}`;
+      this._checarBloqueo(key);
+      const d = t ? db.prepare('SELECT * FROM dispositivos WHERE token_hash = ? AND activo = 1').get(sha256(t)) : null;
+      if (!d) { this._falla(key); throw new Error400('Token de dispositivo inválido', 401); }
+      return d;
+    },
+    // ID con el que el empleado está dado de alta en el checador (si no es su mismo código).
+    setIdBiometrico(empresaId, id, idb) {
+      const v = idb === null || idb === '' || idb === undefined ? null : String(idb).trim();
+      if (v !== null) {
+        if (!/^[A-Za-z0-9._-]{1,32}$/.test(v)) throw new Error400('ID de checador inválido');
+        if (db.prepare('SELECT 1 FROM empleados WHERE empresa_id = ? AND id != ? AND (id_biometrico = ? OR (id_biometrico IS NULL AND codigo = ?))').get(empresaId, id, v, v)) throw new Error400('Ese ID ya corresponde a otro empleado');
+      }
+      const r = db.prepare('UPDATE empleados SET id_biometrico = ? WHERE id = ? AND empresa_id = ?').run(v, id, empresaId);
+      if (!r.changes) throw new Error400('Empleado no encontrado', 404);
+    },
+
+    // Recibe marcajes desde un checador. Idempotente: reenviar el mismo evento no lo duplica.
+    recibirEventos(disp, { eventos, hora_dispositivo } = {}) {
+      if (!Array.isArray(eventos) || !eventos.length) throw new Error400('eventos (arreglo) requerido');
+      if (eventos.length > 500) throw new Error400('Máximo 500 eventos por envío', 413);
+      const ahoraMs = Date.now();
+      let deriva = null;
+      if (hora_dispositivo) { const t = Date.parse(hora_dispositivo); if (!isNaN(t)) deriva = Math.round((t - ahoraMs) / 1000); }
+      db.prepare('UPDATE dispositivos SET ultimo_contacto = ?, deriva_seg = COALESCE(?, deriva_seg) WHERE id = ?').run(ahora(), deriva, disp.id);
+
+      const buscarEmp = (idx) => db.prepare('SELECT * FROM empleados WHERE empresa_id = ? AND activo = 1 AND id_biometrico = ?').get(disp.empresa_id, idx)
+        || db.prepare('SELECT * FROM empleados WHERE empresa_id = ? AND activo = 1 AND id_biometrico IS NULL AND codigo = ?').get(disp.empresa_id, idx);
+      const indexados = eventos.map((e, i) => ({ e: e ?? {}, i, t: Date.parse(e?.ts) }));
+      indexados.sort((a, b) => (isNaN(a.t) ? 1 : isNaN(b.t) ? -1 : a.t - b.t));   // cronológico, para alternar bien entrada/salida
+      const resultados = new Array(eventos.length);
+
+      for (const { e, i, t } of indexados) {
+        const res = (estado, extra = {}) => { resultados[i] = { estado, ...(e.evento_id != null ? { evento_id: e.evento_id } : {}), ...extra }; };
+        const idx = e.id_empleado == null ? '' : String(e.id_empleado).trim();
+        if (!idx) { res('error', { error: 'id_empleado requerido' }); continue; }
+        if (isNaN(t)) { res('error', { error: 'ts inválido (usa ISO-8601 con zona, ej. 2027-01-04T08:01:00-06:00)' }); continue; }
+        if (t > ahoraMs + 5 * 60e3) { res('error', { error: 'ts en el futuro' }); continue; }
+        if (t < ahoraMs - 366 * 86400e3) { res('error', { error: 'ts demasiado antiguo (máx. 1 año)' }); continue; }
+        const tipoPedido = e.tipo ?? 'auto';
+        if (!['entrada', 'salida', 'auto'].includes(tipoPedido)) { res('error', { error: "tipo debe ser 'entrada', 'salida' o 'auto'" }); continue; }
+        const emp = buscarEmp(idx);
+        if (!emp) { res('error', { error: `Empleado '${idx}' no encontrado o inactivo` }); continue; }
+        const iso = new Date(t).toISOString();
+        const ref = e.evento_id != null ? String(e.evento_id).slice(0, 100) : sha256(`${idx}|${iso}`).slice(0, 32);
+        if (db.prepare('SELECT 1 FROM registros WHERE empresa_id = ? AND dispositivo_id = ? AND ref_externa = ?').get(disp.empresa_id, disp.id, ref)) { res('duplicado'); continue; }
+        let tipo = tipoPedido;
+        if (tipo === 'auto') {
+          const ult = db.prepare(`SELECT tipo, ts FROM registros WHERE empresa_id = ? AND empleado_id = ? AND tipo IN ('entrada','salida') AND ts <= ?
+            AND id NOT IN (SELECT anula_id FROM registros WHERE anula_id IS NOT NULL AND empresa_id = ?) ORDER BY ts DESC, id DESC LIMIT 1`).get(disp.empresa_id, emp.id, iso, disp.empresa_id);
+          if (ult && t - Date.parse(ult.ts) < ANTIREBOTE_SEG * 1000) { res('ignorado', { motivo: 'rebote: menos de 60 s del marcaje anterior' }); continue; }
+          tipo = ult?.tipo === 'entrada' ? 'salida' : 'entrada';
+        }
+        const r = insertarRegistro({ empresa_id: disp.empresa_id, empleado_id: emp.id, sucursal_id: disp.sucursal_id, tipo, ts: iso, origen: 'dispositivo',
+          dispositivo_id: disp.id, ref_externa: ref, ts_recepcion: ahora() });
+        res('registrado', { id: r.id, empleado: emp.nombre, tipo });
+      }
+      return { recibidos: eventos.length, registrados: resultados.filter((r) => r.estado === 'registrado').length, resultados, hora_servidor: ahora(), deriva_seg: deriva };
+    },
+
+    // ---------- Excel automático de horas extra y pago ----------
+    excelHorasExtra(empresaId, { desde, hasta }) {
+      const he = this.horasExtra(empresaId, { desde, hasta });
+      const dias = this.reporte(empresaId, { desde, hasta });
+      const empresa = db.prepare('SELECT nombre FROM empresas WHERE id = ?').get(empresaId);
+      const sal = new Map(db.prepare('SELECT id, salario_diario FROM empleados WHERE empresa_id = ?').all(empresaId).map((e) => [e.id, e.salario_diario]));
+
+      const porEmp = new Map();
+      for (const f of he.filas) {
+        const a = porEmp.get(f.empleado_id) || { codigo: f.codigo, nombre: f.nombre, salario: sal.get(f.empleado_id), trab: 0, extra: 0, dobles: 0, triples: 0, costo: 0, sinSalario: false };
+        a.trab += f.horas_trabajadas; a.extra += f.horas_extra; a.dobles += f.horas_dobles; a.triples += f.horas_triples;
+        if (f.costo_extra == null) a.sinSalario = true; else a.costo += f.costo_extra;
+        porEmp.set(f.empleado_id, a);
+      }
+      const r2 = (n) => Math.round(n * 100) / 100;
+      const resumen = {
+        nombre: 'Resumen a pagar',
+        columnas: [{ titulo: 'Código', ancho: 10 }, { titulo: 'Empleado', ancho: 28 }, { titulo: 'Salario diario', formato: 'moneda', ancho: 15 },
+          { titulo: 'Horas trabajadas', formato: 'decimal', ancho: 17 }, { titulo: 'Horas extra', formato: 'decimal', ancho: 13 },
+          { titulo: `Horas al doble`, formato: 'decimal', ancho: 15 }, { titulo: `Horas al triple`, formato: 'decimal', ancho: 15 },
+          { titulo: 'Monto horas extra a pagar', formato: 'moneda', ancho: 26 }, { titulo: 'Observación', ancho: 36 }],
+        filas: [...porEmp.values()].sort((a, b) => a.nombre.localeCompare(b.nombre)).map((a) => [a.codigo, a.nombre, a.salario, r2(a.trab), r2(a.extra), r2(a.dobles), r2(a.triples), a.sinSalario ? null : r2(a.costo), a.sinSalario ? 'Falta salario diario: capturarlo para calcular el monto' : '']),
+        totales: { etiqueta: 'Total', sumar: [3, 4, 5, 6, 7] },
+      };
+      const semanal = {
+        nombre: 'Horas extra por semana',
+        columnas: [{ titulo: 'Semana (lun)', ancho: 14 }, { titulo: 'Semana (dom)', ancho: 14 }, { titulo: 'Código', ancho: 10 }, { titulo: 'Empleado', ancho: 28 },
+          { titulo: 'Horas trabajadas', formato: 'decimal', ancho: 17 }, { titulo: 'Horas extra', formato: 'decimal', ancho: 13 }, { titulo: 'Al doble', formato: 'decimal', ancho: 11 },
+          { titulo: 'Al triple', formato: 'decimal', ancho: 11 }, { titulo: 'Valor hora', formato: 'moneda', ancho: 13 }, { titulo: 'Monto a pagar', formato: 'moneda', ancho: 16 }, { titulo: 'Alertas', ancho: 70 }],
+        filas: he.filas.map((f) => [f.semana_inicio, f.semana_fin, f.codigo, f.nombre, f.horas_trabajadas, f.horas_extra, f.horas_dobles, f.horas_triples, f.tarifa_hora, f.costo_extra, f.alertas.join(' | ')]),
+        totales: { etiqueta: 'Total', sumar: [4, 5, 6, 7, 9] },
+      };
+      const diario = {
+        nombre: 'Asistencia diaria',
+        columnas: [{ titulo: 'Fecha', ancho: 12 }, { titulo: 'Código', ancho: 10 }, { titulo: 'Empleado', ancho: 28 }, { titulo: 'Sucursal', ancho: 20 }, { titulo: 'Entrada', ancho: 10 },
+          { titulo: 'Salida', ancho: 10 }, { titulo: 'Horas', formato: 'decimal', ancho: 10 }, { titulo: 'Incompleto', ancho: 12 }],
+        filas: dias.map((d) => [d.fecha, d.codigo, d.nombre, d.sucursal, d.entrada, d.salida, d.horas, d.incompleto ? 'Sí' : '']),
+        totales: { etiqueta: 'Total', sumar: [6] },
+      };
+      const c = he.config;
+      const notas = {
+        nombre: 'Notas',
+        columnas: [{ titulo: 'Notas', ancho: 120 }],
+        filas: [[`Empresa: ${empresa.nombre}`], [`Periodo solicitado: ${desde} a ${hasta}`],
+          ['Las semanas se muestran completas (lunes a domingo), aunque el periodo empiece o termine a media semana.'],
+          [`Parámetros usados: hasta ${c.extra_tope_semanal} h extra por semana a ×${c.mult_doble}; el excedente a ×${c.mult_triple}. Límites de aviso: ${c.extra_tope_diario} h extra por día y ${c.extra_dias_semana} días por semana.`],
+          ['Monto a pagar = valor de la hora (salario diario ÷ horas de jornada) × horas × multiplicador. Es el pago total de las horas extra.'],
+          ['No incluye cuotas patronales, ni el efecto en aguinaldo, vacaciones, PTU o impuestos.'],
+          ['Los límites legales deben confirmarse con tu contador o abogado laboral; pueden cambiar con los lineamientos de la reforma.'],
+          [`Generado: ${ahora()}`]],
+      };
+      return crearXlsx([resumen, semanal, diario, notas]);
     },
 
     // ---------- Horas extra y costo ----------

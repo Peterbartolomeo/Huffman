@@ -36,8 +36,18 @@ function csv(filas) {
   return '﻿' + [cols.join(','), ...filas.map((f) => cols.map((c) => esc(f[c])).join(','))].join('\n');
 }
 
+const ipDe = (req) => (process.env.TRUST_PROXY ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress || '';
+const COOKIE_EXTRA = () => (process.env.INSECURE_COOKIES ? '' : '; Secure');
+
 export function crearServidor(db = openDb()) {
   const svc = crearServicio(db);
+  const registros = new Map();   // ip -> { n, desde } para limitar altas de empresas
+  const limiteRegistro = (ip) => {
+    const max = +process.env.REGISTRO_MAX_POR_HORA || 5, ahora = Date.now();
+    const r = registros.get(ip);
+    if (!r || ahora - r.desde > 3600e3) { registros.set(ip, { n: 1, desde: ahora }); return; }
+    if (++r.n > max) throw new Error400('Demasiados registros desde esta red. Intenta más tarde.', 429);
+  };
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -54,11 +64,31 @@ export function crearServidor(db = openDb()) {
         return json(res, 200, svc.marcar(m[1], m[2], await leerJson(req)));
       }
 
+      // ----- Alta de empresas (autoservicio) -----
+      if (p === '/api/registro' && req.method === 'POST') {
+        if (process.env.REGISTRO_CERRADO) return json(res, 403, { error: 'El registro de nuevas empresas está cerrado' });
+        const b = await leerJson(req);
+        if (process.env.REGISTRO_CODIGO && b.codigo !== process.env.REGISTRO_CODIGO) return json(res, 403, { error: 'Código de invitación inválido' });
+        limiteRegistro(ipDe(req));
+        const { slug } = svc.registrarEmpresa(b);
+        const t = svc.login(b.email, b.password);
+        return json(res, 201, { ok: true, slug }, { 'Set-Cookie': `sid=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${COOKIE_EXTRA()}` });
+      }
+
+      // ----- API para checadores externos (autenticación por token de dispositivo) -----
+      if (p.startsWith('/api/dispositivos/')) {
+        const auth = req.headers.authorization || '';
+        const disp = svc.dispositivoPorToken(auth.startsWith('Bearer ') ? auth.slice(7).trim() : '', ipDe(req));
+        if (p === '/api/dispositivos/ping' && req.method === 'GET') return json(res, 200, { ok: true, dispositivo: disp.nombre, hora_servidor: new Date().toISOString() });
+        if (p === '/api/dispositivos/eventos' && req.method === 'POST') return json(res, 200, svc.recibirEventos(disp, await leerJson(req)));
+        return json(res, 404, { error: 'No encontrado' });
+      }
+
       // ----- Login -----
       if (p === '/api/admin/login' && req.method === 'POST') {
         const { email, password } = await leerJson(req);
         const t = svc.login(email, password);
-        return json(res, 200, { ok: true }, { 'Set-Cookie': `sid=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${process.env.INSECURE_COOKIES ? '' : '; Secure'}` });
+        return json(res, 200, { ok: true }, { 'Set-Cookie': `sid=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${COOKIE_EXTRA()}` });
       }
       if (p === '/api/admin/logout' && req.method === 'POST') {
         svc.logout(cookie(req, 'sid'));
@@ -81,6 +111,16 @@ export function crearServidor(db = openDb()) {
         if (p === '/api/admin/sucursales' && req.method === 'GET') return json(res, 200, svc.listarSucursales(eid));
         if (p === '/api/admin/sucursales' && req.method === 'POST') return json(res, 201, { id: svc.crearSucursal(eid, await leerJson(req)) });
         if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/laboral$/)) && req.method === 'POST') { svc.actualizarLaboral(eid, +m[1], await leerJson(req)); return json(res, 200, { ok: true }); }
+        if (p === '/api/admin/dispositivos' && req.method === 'GET') return json(res, 200, svc.listarDispositivos(eid));
+        if (p === '/api/admin/dispositivos' && req.method === 'POST') return json(res, 201, svc.crearDispositivo(eid, await leerJson(req)));
+        if ((m = p.match(/^\/api\/admin\/dispositivos\/(\d+)\/token$/)) && req.method === 'POST') return json(res, 200, svc.rotarTokenDispositivo(eid, +m[1]));
+        if ((m = p.match(/^\/api\/admin\/dispositivos\/(\d+)\/activo$/)) && req.method === 'POST') { svc.setDispositivoActivo(eid, +m[1], (await leerJson(req)).activo); return json(res, 200, { ok: true }); }
+        if ((m = p.match(/^\/api\/admin\/empleados\/(\d+)\/id-biometrico$/)) && req.method === 'POST') { svc.setIdBiometrico(eid, +m[1], (await leerJson(req)).id_biometrico); return json(res, 200, { ok: true }); }
+        if (p === '/api/admin/excel' && req.method === 'GET') {
+          const buf = svc.excelHorasExtra(eid, q);
+          res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': `attachment; filename="horas_extra_${q.desde}_${q.hasta}.xlsx"`, 'Cache-Control': 'no-store', ...HEADERS });
+          return res.end(buf);
+        }
         if (p === '/api/admin/config-extra' && req.method === 'GET') return json(res, 200, svc.configExtra(eid));
         if (p === '/api/admin/config-extra' && req.method === 'POST') return json(res, 200, svc.guardarConfigExtra(eid, await leerJson(req)));
         if (p === '/api/admin/horas-extra' && req.method === 'GET') {
@@ -108,7 +148,7 @@ export function crearServidor(db = openDb()) {
 
       // ----- Estáticos -----
       if (req.method !== 'GET') return json(res, 405, { error: 'Método no permitido' });
-      let file = p === '/' ? '/admin.html' : /^\/k\/[a-z0-9-]+\/[a-z0-9-]+$/.test(p) ? '/kiosk.html' : p;
+      let file = p === '/' ? '/admin.html' : p === '/registro' ? '/registro.html' : /^\/k\/[a-z0-9-]+\/[a-z0-9-]+$/.test(p) ? '/kiosk.html' : p;
       const full = path.normalize(path.join(PUBLIC, file));
       if (!full.startsWith(PUBLIC + path.sep)) return json(res, 403, { error: 'Prohibido' });
       try {

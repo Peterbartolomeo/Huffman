@@ -116,6 +116,101 @@ test('horas extra por API: costo semanal con salario del empleado', async () => 
   assert.match(csv.headers.get('content-type'), /text\/csv/);
 });
 
+test('registro de empresas nuevas (autoservicio)', async () => {
+  const ok = await post('/api/registro', { nombre: 'Panadería Ñandú & Hijos', email: 'dueno@panaderia.mx', password: 'una-clave-larga-3' });
+  assert.equal(ok.status, 201);
+  const d = await ok.json();
+  assert.match(d.slug, /^panaderia-nandu-hijos/);
+  const cookieNueva = ok.headers.get('set-cookie').split(';')[0];
+  const yo = await (await fetch(base + '/api/admin/yo', { headers: { cookie: cookieNueva } })).json();
+  assert.equal(yo.empresa.nombre, 'Panadería Ñandú & Hijos');
+  const sucs = await (await fetch(base + '/api/admin/sucursales', { headers: { cookie: cookieNueva } })).json();
+  assert.equal(sucs.length, 1, 'se crea una sucursal inicial');
+  assert.equal((await post('/api/registro', { nombre: 'Otra', email: 'DUENO@panaderia.mx', password: 'una-clave-larga-3' })).status, 400, 'correo repetido');
+  assert.equal((await post('/api/registro', { nombre: 'X', email: 'x@x.mx', password: 'corta' })).status, 400, 'contraseña corta');
+  assert.equal((await post('/api/registro', { nombre: 'Y', email: 'no-es-correo', password: 'una-clave-larga-3' })).status, 400);
+});
+
+test('registro con código de invitación y límite por red', async () => {
+  process.env.REGISTRO_CODIGO = 'secreto123';
+  try {
+    assert.equal((await post('/api/registro', { nombre: 'Z', email: 'z@z.mx', password: 'una-clave-larga-4' })).status, 403);
+    assert.equal((await post('/api/registro', { nombre: 'Z', email: 'z@z.mx', password: 'una-clave-larga-4', codigo: 'secreto123' })).status, 201);
+  } finally { delete process.env.REGISTRO_CODIGO; }
+  const db2 = openDb(':memory:'); const srv2 = crearServidor(db2).listen(0);
+  process.env.REGISTRO_MAX_POR_HORA = '2';
+  try {
+    const b2 = `http://localhost:${srv2.address().port}`;
+    const reg = (n) => fetch(b2 + '/api/registro', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nombre: `Emp ${n}`, email: `e${n}@x.mx`, password: 'una-clave-larga-5' }) });
+    assert.equal((await reg(1)).status, 201); assert.equal((await reg(2)).status, 201); assert.equal((await reg(3)).status, 429);
+  } finally { delete process.env.REGISTRO_MAX_POR_HORA; srv2.close(); }
+});
+
+test('checadores externos: alta de dispositivo, eventos, duplicados y rebotes', async () => {
+  assert.equal((await adm('empleados', 'POST', { nombre: 'Rosa Huella', codigo: 'D1', pin: '9090' })).status, 201);
+  const crear = await adm('dispositivos', 'POST', { nombre: 'Huella entrada Centro', sucursal_id: 1, tipo: 'huella' });
+  assert.equal(crear.status, 201);
+  const { token } = await crear.json();
+  assert.match(token, /^ck_/);
+  const lista = await (await adm('dispositivos')).json();
+  assert.equal(JSON.stringify(lista).includes(token), false, 'el token no se vuelve a mostrar');
+
+  const ev = (body, t = token) => fetch(base + '/api/dispositivos/eventos', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` }, body: JSON.stringify(body) });
+  assert.equal((await ev({ eventos: [{ id_empleado: 'D1', ts: new Date().toISOString() }] }, 'ck_falso')).status, 401);
+  assert.equal((await fetch(base + '/api/dispositivos/ping', { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+
+  const hace = (min) => new Date(Date.now() - min * 60e3).toISOString();
+  const r1 = await (await ev({ hora_dispositivo: new Date(Date.now() + 90e3).toISOString(), eventos: [
+    { id_empleado: 'D1', ts: hace(300), evento_id: 'e1' },            // entrada (auto)
+    { id_empleado: 'D1', ts: hace(299.5), evento_id: 'e2' },          // rebote < 60 s
+    { id_empleado: 'D1', ts: hace(120), evento_id: 'e3' },            // salida (auto)
+    { id_empleado: 'NOEXISTE', ts: hace(100), evento_id: 'e4' },
+    { id_empleado: 'D1', ts: new Date(Date.now() + 3600e3).toISOString(), evento_id: 'e5' },
+    { id_empleado: 'D1', ts: hace(60), tipo: 'entrada', evento_id: 'e6' },   // tipo explícito
+  ] })).json();
+  assert.deepEqual(r1.resultados.map((r) => r.estado), ['registrado', 'ignorado', 'registrado', 'error', 'error', 'registrado']);
+  assert.deepEqual([r1.resultados[0].tipo, r1.resultados[2].tipo, r1.resultados[5].tipo], ['entrada', 'salida', 'entrada']);
+  assert.ok(Math.abs(r1.deriva_seg - 90) <= 3, 'detecta la diferencia de hora del equipo');
+
+  // Reintentar el mismo envío no duplica nada
+  const r2 = await (await ev({ eventos: [{ id_empleado: 'D1', ts: hace(300), evento_id: 'e1' }, { id_empleado: 'D1', ts: hace(120), evento_id: 'e3' }] })).json();
+  assert.deepEqual(r2.resultados.map((r) => r.estado), ['duplicado', 'duplicado']);
+
+  const disp = (await (await adm('dispositivos')).json())[0];
+  assert.equal(disp.eventos, 3); assert.ok(disp.ultimo_contacto); assert.ok(Math.abs(disp.deriva_seg - 90) <= 3);
+
+  // ID del checador distinto al código del empleado
+  const rosa = (await (await adm('empleados')).json()).find((e) => e.codigo === 'D1');
+  assert.equal((await adm(`empleados/${rosa.id}/id-biometrico`, 'POST', { id_biometrico: '9001' })).status, 200);
+  assert.equal((await adm(`empleados/${rosa.id}/id-biometrico`, 'POST', { id_biometrico: '101' })).status, 400, 'choca con el código de otro empleado');
+  const r3 = await (await ev({ eventos: [{ id_empleado: '9001', ts: hace(30), tipo: 'salida', evento_id: 'e7' }, { id_empleado: 'D1', ts: hace(20), evento_id: 'e8' }] })).json();
+  assert.deepEqual(r3.resultados.map((r) => r.estado), ['registrado', 'error']);
+
+  // Los registros del checador quedan dentro de la cadena inalterable y en el reporte
+  const v = await (await adm('verificar')).json();
+  assert.equal(v.ok, true, JSON.stringify(v));
+  const regs = await (await adm(`registros?desde=${new Date().toISOString().slice(0, 10)}&hasta=${new Date(Date.now() + 86400e3).toISOString().slice(0, 10)}`)).json();
+  assert.ok(regs.some((r) => r.origen === 'dispositivo' && r.codigo === 'D1'));
+
+  // Desactivar el equipo corta el acceso; rotar el token invalida el anterior
+  assert.equal((await adm(`dispositivos/${disp.id}/activo`, 'POST', { activo: false })).status, 200);
+  assert.equal((await ev({ eventos: [{ id_empleado: '9001', ts: hace(1) }] })).status, 401);
+  assert.equal((await adm(`dispositivos/${disp.id}/activo`, 'POST', { activo: true })).status, 200);
+  const nuevo = await (await adm(`dispositivos/${disp.id}/token`, 'POST', {})).json();
+  assert.equal((await ev({ eventos: [{ id_empleado: '9001', ts: hace(1) }] })).status, 401, 'token viejo');
+  assert.equal((await ev({ eventos: [{ id_empleado: '9001', ts: hace(1), evento_id: 'e9' }] }, nuevo.token)).status, 200);
+});
+
+test('descarga el Excel de horas extra', async () => {
+  const r = await adm('excel?desde=2026-11-02&hasta=2026-11-08');
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /spreadsheetml\.sheet/);
+  const buf = Buffer.from(await r.arrayBuffer());
+  assert.equal(buf.subarray(0, 2).toString(), 'PK');
+  assert.ok(buf.includes(Buffer.from('xl/worksheets/sheet4.xml')), 'resumen, semanal, diario y notas');
+  assert.equal((await adm('excel?desde=mal&hasta=2026-11-08')).status, 400);
+});
+
 test('exporta CSV', async () => {
   const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Mexico_City' });
   const r = await adm(`reporte?formato=csv&desde=2020-01-01&hasta=${hoy}`);

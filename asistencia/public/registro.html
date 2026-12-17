@@ -1,0 +1,16 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Crear cuenta · Asistencia</title>
+<link rel="stylesheet" href="/style.css"></head><body>
+<div class="wrap"><div class="card" style="max-width:440px;margin:40px auto">
+  <h1>Crea tu cuenta</h1>
+  <p class="mut">Registro de entradas y salidas, horas extra y monto a pagar, con Excel automático.</p>
+  <form id="f">
+    <div class="row"><input name="nombre" placeholder="Nombre de la empresa" required maxlength="80" style="width:100%"></div>
+    <div class="row"><input name="email" type="email" placeholder="Correo del administrador" required style="width:100%"></div>
+    <div class="row"><input name="password" type="password" placeholder="Contraseña (mínimo 10 caracteres)" required minlength="10" style="width:100%"></div>
+    <div class="row" id="rcodigo" hidden><input name="codigo" placeholder="Código de invitación" style="width:100%"></div>
+    <button>Crear cuenta</button> <a href="/" style="margin-left:12px">Ya tengo cuenta</a>
+    <p id="msg" class="err"></p>
+  </form>
+</div></div>
+<script src="/registro.js"></script></body></html>
